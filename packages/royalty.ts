@@ -38,9 +38,15 @@ export function replay(events: Event[], canonicalBlocks: Map<number, string>, de
     c.levels.length
       ? (BigInt(c.levels.reduce((a, b) => a + b, 0)) * 10n ** BigInt(decimals)) / BigInt(c.levels.length)
       : 0n
-  for (const e of [...events].sort((a, b) => a.block - b.block || a.order - b.order || a.index - b.index)) {
-    if (e.network !== 'local' || e.contract !== 'fixture-v2' || !canonicalBlocks.has(e.block))
+  const ordered = [...events].sort((a, b) => a.block - b.block || a.order - b.order || a.index - b.index)
+  let next = ordered[0]?.block ?? 0
+  for (const e of ordered) {
+    if (e.network !== 'local' || e.contract !== 'fixture-v2' || !Number.isSafeInteger(e.block) || e.block < 0)
       throw Error('事件來源或區塊缺漏，等待核對')
+    // Require canonical evidence even for heights with no matching events.
+    for (; next <= e.block; next++) {
+      if (!canonicalBlocks.get(next)?.trim()) throw Error('區塊缺漏，等待核對')
+    }
     if (canonicalBlocks.get(e.block) !== e.hash) continue
     const key = [e.network, e.contract, e.tx, e.index].join('/')
     const value = canonical(e)

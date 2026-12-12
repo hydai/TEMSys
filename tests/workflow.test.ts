@@ -705,6 +705,25 @@ test('v2 projection normalizes title, includes two votes, truncates, handles reo
   assert.throws(() => replay([register, { ...register, index: 1 }], map))
   assert.throws(() => replay([review], map))
   assert.throws(() => replay([register], new Map()))
+  const claim: Event = {
+    ...base,
+    type: 'claim',
+    block: 3,
+    hash: 'last',
+    index: 3,
+    recipient: 'wallet:A',
+    amount: '40000000',
+  }
+  const events: Event[] = [claim, register, review, { ...review, index: 2, nullifier: 'second' }]
+  const blocks = new Map([
+    [1, 'h'],
+    [3, 'last'],
+  ])
+  assert.throws(() => replay(events, blocks), /區塊缺漏/)
+  blocks.set(2, 'empty')
+  assert.equal(replay(events, blocks)[0].status, '模擬已領')
+  assert.throws(() => replay([{ ...register, block: 1.5 }], new Map([[1.5, 'h']])), /區塊缺漏/)
+  assert.throws(() => replay([register, { ...claim, block: Number.MAX_SAFE_INTEGER }], blocks), /區塊缺漏/)
   assert.equal(replay([register, { ...review, hash: 'orphan' }], map)[0].count, 0)
   assert.throws(() =>
     replay(
