@@ -183,6 +183,7 @@ input.onkeydown = (e) => {
 document.querySelector('#ask').onclick = () => requestSearch(true)
 clear.onclick = () => {
   input.value = ''
+  reset()
   requestSearch(false)
 }
 // Install the handlers first so a missing data script cannot disable retries.

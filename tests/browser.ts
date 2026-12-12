@@ -216,8 +216,9 @@ async function stallDeviceModel(page: Page) {
       value: {
         availability: async () => 'available',
         create: async () => ({
-          prompt: () =>
+          prompt: (input: string) =>
             new Promise<string>((finish) => {
+              document.body.dataset.question = JSON.parse(input.slice(input.indexOf('\n') + 1)).question
               document.addEventListener('finish-model', () => finish('[0]'), { once: true })
               document.body.dataset.model = 'waiting'
             }),
@@ -272,6 +273,48 @@ async function cancelDeviceSearch(page: Page) {
   await page.evaluate(() => document.dispatchEvent(new Event('finish-model')))
   assert.equal(await answers.innerText(), saved)
   assert.equal(await button(page, '清除問答').isVisible(), !!saved)
+}
+async function clearBeforeIndexRefresh(page: Page) {
+  const query = page.getByLabel('搜尋專欄')
+  const answers = page.locator('#answers')
+  await page.locator('#local-ai').uncheck()
+  await query.fill('雜湊')
+  await click(page, '找出相關段落')
+  await answers.locator('.citation').first().waitFor()
+
+  // Hold the clear action's refresh until the next question has been answered.
+  let release!: () => void
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await page.route(
+    '**/search.json',
+    async (route) => {
+      await blocked
+      await route.fallback()
+    },
+    { times: 1 },
+  )
+  try {
+    const refreshing = page.waitForRequest('**/search.json')
+    await click(page, '清除問答')
+    await refreshing
+    assert.equal(await answers.textContent(), '')
+    assert.ok(await button(page, '清除問答').isHidden())
+    await page.locator('#local-ai').check()
+    await query.fill('Merkle')
+    await click(page, '找出相關段落')
+    await page.locator('body[data-model="waiting"]').waitFor()
+    assert.equal((await page.locator('body').getAttribute('data-question'))?.trim(), 'merkle')
+    await page.evaluate(() => document.dispatchEvent(new Event('finish-model')))
+    await visible(page, '裝置端 AI 選文 · 請核對原文')
+    const late = page.waitForResponse('**/search.json')
+    release()
+    await late
+    assert.deepEqual(await answers.locator('h3').allTextContents(), ['Merkle'])
+  } finally {
+    release()
+  }
 }
 async function signIn(page: Page, name: string) {
   await page.getByLabel('帳號').fill(name)
@@ -771,6 +814,7 @@ try {
 
   const catalog = await newPage(2)
   await cancelDeviceSearch(catalog)
+  await clearBeforeIndexRefresh(catalog)
   const live = await fetch(root(2) + '/search.json').then((r) => r.json())
   const first = live.index[0]
   assert.ok(first.date && first.byline)
