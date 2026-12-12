@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { unzipSync } from 'fflate'
+import { DatabaseSync } from 'node:sqlite'
 import { Store } from '../packages/store.ts'
 import { buildSite } from '../packages/publisher.ts'
 import { once } from 'node:events'
@@ -755,6 +756,27 @@ try {
   assert.equal(await note.inputValue(), 'PRIVATE_EXPLANATION')
   await click(editor, '確認撤稿')
   await visible(editor, '已撤稿')
+  // Acknowledgement precedes the Git, site and mirror work. Do not stop
+  // the server or clean its Git staging directory while it is still writing.
+  const journal = new DatabaseSync(join(tmp, 'journal.db'), { readOnly: true })
+  try {
+    const sync = journal.prepare("SELECT count(*) AS n FROM outbox WHERE k IN (?,?) AND state='done'")
+    const key = 'remove/' + first.id
+    const deadline = Date.now() + 30000
+    while (sync.get(key + '/site', key + '/mirror')?.n !== 2) {
+      assert.ok(Date.now() < deadline, 'Retraction synchronization did not complete')
+      await wait(150)
+    }
+  } finally {
+    journal.close()
+  }
+  for (const path of ['/catalog.json', '/read/' + first.id + '/index.html']) {
+    const response = await fetch(root(2) + path)
+    assert.ok(response.ok)
+    const body = await response.text()
+    assert.match(body, /已公開的撤稿說明/)
+    assert.doesNotMatch(body, /PRIVATE_EXPLANATION/)
+  }
 
   async function manageAccount(name: string) {
     const admin = await newPage(1)
@@ -787,9 +809,6 @@ try {
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1))
   assert.deepEqual([...errors], [])
   assert.ok(logs.every((x) => ![invite, password, 'Merkle', 'referee'].some((v) => x.includes(v))))
-  console.log(
-    'Local browser OK. Covered snapshot recovery, write and read retries, draft isolation, glossary changes, discussions, passkey and session expiry, approval, consent, publication, simulated payments, animation, live and offline search, desktop and mobile. No external page requests.',
-  )
 } catch (e) {
   console.error(errors, logs.slice(-4))
   for (const page of pages) console.error((await page.locator('body').innerText()).slice(-420))
@@ -801,5 +820,8 @@ try {
     server.kill('SIGTERM')
     await exited
   }
-  rmSync(tmp, { recursive: true, force: true })
+  rmSync(tmp, { recursive: true, force: true, maxRetries: 3 })
 }
+console.log(
+  'Local browser OK. Covered recovery, receipts, rotation, draft isolation, glossary changes, discussions, staff conflicts, sessions, consent, publication, simulated payments, animation, live and offline search, retraction and cleanup on desktop and mobile. No external page requests.',
+)

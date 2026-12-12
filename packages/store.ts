@@ -29,12 +29,13 @@ export class Store {
     this.clock = clock
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(join(dir, 'journal.db'))
-    this.db.exec(
-      `PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;`,
-    )
-    if (this.one<{ user_version: number }>('PRAGMA user_version')!.user_version > 3)
-      throw Error('資料庫版本過新')
-    this.db.exec(`BEGIN IMMEDIATE;
+    try {
+      this.db.exec(
+        `PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;`,
+      )
+      if (this.one<{ user_version: number }>('PRAGMA user_version')!.user_version > 3)
+        throw Error('資料庫版本過新')
+      this.db.exec(`BEGIN IMMEDIATE;
  CREATE TABLE IF NOT EXISTS staff(name TEXT PRIMARY KEY,role TEXT NOT NULL,active INTEGER NOT NULL,digest TEXT,salt TEXT,passkey TEXT);
  CREATE TABLE IF NOT EXISTS sessions(digest TEXT PRIMARY KEY,name TEXT REFERENCES staff,expires INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS challenges(nonce TEXT PRIMARY KEY,purpose TEXT NOT NULL,expires INTEGER NOT NULL);
@@ -51,7 +52,6 @@ export class Store {
  CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT);
  CREATE TABLE IF NOT EXISTS quotas(bucket TEXT PRIMARY KEY,n INTEGER,expires INTEGER);
  `)
-    try {
       // Keep the idempotency key out of SQLite and database snapshots. The write
       // transaction serializes first startup between the web and job processes.
       const keyPath = join(dir, 'operations.key')
@@ -74,7 +74,7 @@ export class Store {
         this.db.exec('ALTER TABLE staff ADD COLUMN accountVersion INTEGER NOT NULL DEFAULT 1')
       this.db.exec('PRAGMA user_version=3; COMMIT;')
     } catch (error) {
-      this.db.exec('ROLLBACK')
+      if (this.db.isTransaction) this.db.exec('ROLLBACK')
       this.db.close()
       throw error
     }

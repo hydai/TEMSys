@@ -3,6 +3,7 @@ import { serveStatic } from '@hono/node-server/serve-static'
 import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { join, resolve } from 'node:path'
+import { setTimeout as wait } from 'node:timers/promises'
 import { z } from 'zod'
 import { staffPassword } from '../packages/shared.ts'
 import { Store, Problem, ensure } from '../packages/store.ts'
@@ -14,12 +15,46 @@ import { work, buildSite } from '../packages/publisher.ts'
 
 process.umask(0o077)
 const dir = resolve(process.env.TEM_DATA ?? '.local/runtime')
-const db = new Store(dir)
+function handleContention(error: unknown) {
+  // SQLite extended result codes retain the primary code in the low byte.
+  // Retry SQLITE_BUSY / SQLITE_LOCKED only. Configuration, integrity and
+  // restore errors must still stop startup or surface to the operator.
+  if (
+    error instanceof Error &&
+    'code' in error &&
+    error.code === 'ERR_SQLITE_ERROR' &&
+    'errcode' in error &&
+    typeof error.errcode === 'number' &&
+    [5, 6].includes(error.errcode & 0xff)
+  ) {
+    console.warn('資料庫忙碌，稍後重試')
+    return
+  }
+  throw error
+}
+async function openStore() {
+  for (;;) {
+    try {
+      return new Store(dir)
+    } catch (error) {
+      handleContention(error)
+      await wait(3000)
+    }
+  }
+}
+const db = await openStore()
+function poll() {
+  try {
+    work(db)
+  } catch (error) {
+    handleContention(error)
+  }
+}
 const base = Number(process.env.PORT ?? 4173)
 ensure(db.get('restored') !== 'hold', '復原核對尚未完成')
 if (process.env.TEM_JOB_MODE === 'worker') {
-  work(db)
-  setInterval(() => work(db), 3000)
+  poll()
+  setInterval(poll, 3000)
 } else {
   // Keep the editorial API and retraction worker available while the reader
   // waits for an authoritative snapshot, including after a partial restore.
@@ -127,5 +162,5 @@ if (process.env.TEM_JOB_MODE === 'worker') {
     serve({ fetch: app.fetch, port, hostname: process.env.TEM_CONTAINER === '1' ? '0.0.0.0' : '127.0.0.1' })
     console.log(mode + ' http://127.0.0.1:' + port)
   }
-  if (!process.env.TEM_JOB_MODE) setInterval(() => work(db), 2000)
+  if (!process.env.TEM_JOB_MODE) setInterval(poll, 2000)
 }
