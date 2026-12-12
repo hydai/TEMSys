@@ -59,12 +59,31 @@ function loseReply(page: Page, action: string) {
   return retry
 }
 const retryText = '未收到完整回應，請以相同內容重試'
+const checkingExpiry = new Set<Page>()
+async function submitWithFailedRead(page: Page, submit: string, action: string, status: string) {
+  const requests: string[] = []
+  const observe = (req: import('playwright').Request) => {
+    if (req.url().endsWith('/api/message')) requests.push(req.postDataJSON().request.action)
+  }
+  page.on('request', observe)
+  const reads = loseReply(page, 'read')
+  await click(page, submit)
+  await button(page, '重新讀取進度').waitFor()
+  assert.equal(await button(page, submit).count(), 0)
+  await click(page, '重新讀取進度')
+  await visible(page, status)
+  page.off('request', observe)
+  assert.deepEqual(requests, [action, 'read', 'read'])
+  assert.notEqual(reads.nonces[0], reads.nonces[1])
+}
 async function newPage(n: number, width = 1360) {
   const page = await browser.newPage({ viewport: { width, height: 925 } })
   pages.push(page)
   page.setDefaultTimeout(6500)
   page.on('pageerror', (e) => errors.push(e.name + ' ' + e.message + ' ' + e.stack?.slice(0, 300)))
   page.on('console', (m) => {
+    if (checkingExpiry.has(page) && m.location().url === root(1) + '/api/message' && m.text().includes('401'))
+      return
     if (m.type() === 'error') errors.push(m.text().slice(0, 200))
   })
   await page.route('**/*', async (route) => {
@@ -78,6 +97,26 @@ async function newPage(n: number, width = 1360) {
       errors.push('Grant sent with manuscript')
     if (n === 0 && req.url().endsWith('/api/issue') && req.postData()?.includes('Merkle'))
       errors.push('Manuscript sent to issuer')
+    if (req.url().endsWith('/api/message')) {
+      const message = req.postDataJSON()
+      const action = (message.request ?? message).action
+      if (action === 'comment') {
+        if (
+          !(await page.getByLabel('審稿意見').isDisabled()) ||
+          !(await button(page, '送出意見').isDisabled())
+        )
+          errors.push('Editable pending comment')
+        const clearQuote = button(page, '清除')
+        if ((await clearQuote.count()) && !(await clearQuote.isDisabled()))
+          errors.push('Editable pending quote')
+      }
+      if (
+        action === 'reply' &&
+        (!(await page.getByPlaceholder('逐項回覆…').first().isDisabled()) ||
+          !(await button(page, '回覆').first().isDisabled()))
+      )
+        errors.push('Editable pending reply')
+    }
     const retry = retries.get(page)
     if (retry && req.url().endsWith('/api/message')) {
       const envelope = req.postDataJSON()
@@ -183,9 +222,18 @@ try {
   })
   await editor.getByTitle('設定通行密鑰').click()
   await visible(editor, '已設定通行密鑰')
+  await click(editor, '稿件清單')
+  const staffQuery = editor.getByPlaceholder('搜尋標題')
+  const staffFilter = editor.getByLabel('狀態', { exact: true })
+  await staffQuery.fill('名單')
+  await staffFilter.selectOption('Submitted')
+  await editor.locator('.row').first().click()
+  await visible(editor, '揭露與權利資料')
   await click(editor, '登出')
   await editor.getByLabel('帳號').fill('editor')
   await click(editor, '使用通行密鑰')
+  assert.equal(await staffQuery.inputValue(), '')
+  assert.equal(await staffFilter.inputValue(), '')
   await editor.locator('.row').first().click()
   await editor.getByLabel('referee').check()
   await click(editor, '確認指派')
@@ -233,11 +281,13 @@ try {
   await recover(second)
   await click(second, '撰寫新版')
   await second.getByLabel('文章標題').fill('另一頁的修訂')
+  await second.locator('.cm-content').press('Control+Home')
+  await second.keyboard.insertText('PRIVATE_REVISION_ONLY\n')
   await click(second, '回到審稿進度')
   await click(author, '撰寫新版')
   await author.getByLabel('文章標題').fill('驗證一棵 Merkle Tree')
   await author.locator('.cm-content').press('Control+Home')
-  await author.keyboard.insertText('🌲 新的摘要。\n\n![圖例](assets/image-1.png)\n\n')
+  await author.keyboard.insertText('🌲 新的摘要。leaf\n\n![圖例](assets/image-1.png)\n\n')
   await author.locator('input[accept*="image/jpeg"]').setInputFiles({
     name: 'editor.png',
     mimeType: 'image/png',
@@ -296,7 +346,8 @@ try {
   await proposal.getByText(/語言.*zh-TW/).waitFor()
   await proposal.getByText(/同義詞.*末端節點/).waitFor()
   await proposal.getByText(/例外.*植物名稱/).waitFor()
-  await editor.locator('.row').first().click()
+  await click(editor, '核准譯名')
+  await button(editor, '回復上一版').waitFor()
   await author.getByPlaceholder('逐項回覆…').fill('第二版補充')
   await click(author, '回覆')
   await author.getByText(/必要 · 待確認/).waitFor()
@@ -304,14 +355,30 @@ try {
   assert.equal(await author.getByLabel('文章標題').inputValue(), '驗證一棵 Merkle Tree')
   assert.equal(await credit.inputValue(), '合成插圖')
   assert.match(await author.locator('.cm-content').innerText(), /新的摘要/)
+  const check = author.locator('.checks p').filter({ hasText: 'leaf → 葉節點' })
+  await check.waitFor({ state: 'attached' })
+  await click(editor, '回復上一版')
+  await editor.getByText('尚無提案').waitFor()
+  await author.locator('.checks summary').filter({ hasText: '用詞檢查' }).click()
+  await click(author, '更新詞典')
+  await visible(author, '詞典已更新')
+  await check.waitFor({ state: 'detached' })
+  assert.equal(await credit.inputValue(), '合成插圖')
+  assert.match(await author.locator('.cm-content').innerText(), /leaf/)
+  await editor.locator('.row').first().click()
   await author.getByLabel(/已檢查內文/).check()
-  await click(author, '送回修訂')
-  await visible(author, '已修訂')
+  await submitWithFailedRead(author, '送回修訂', 'revise', '已修訂')
   await click(second, '更新進度')
   await click(second, '檢視以第 1 版為基礎的草稿')
   assert.equal(await second.getByLabel('文章標題').inputValue(), '另一頁的修訂')
   assert.ok(await button(second, '送回修訂').isDisabled())
+  assert.match(await second.locator('.cm-content').innerText(), /PRIVATE_REVISION_ONLY/)
   await click(second, '回到未送出的新稿')
+  const parked = second.locator('.cm-content')
+  const parkedText = await parked.innerText()
+  assert.doesNotMatch(parkedText, /PRIVATE_REVISION_ONLY/)
+  await parked.press('ControlOrMeta+z')
+  assert.equal(await parked.innerText(), parkedText)
   assert.equal(await second.getByLabel('文章標題').inputValue(), '待續新稿')
   assert.equal(await second.getByLabel('一次性投稿額度').inputValue(), otherInvite)
   assert.ok(await second.getByLabel('已保存復原包及密碼').isChecked())
@@ -376,7 +443,39 @@ try {
   await editor.getByText('模擬稿費 v2', { exact: true }).click()
   await editor.getByLabel('評級（逗號分隔）').fill('20,80')
   await click(editor, '模擬領取')
-  await editor.getByText(/模擬已領.*50000000/).waitFor()
+  const simulation = editor.getByText(/模擬已領.*50000000/)
+  await simulation.waitFor()
+  const recipient = author.locator('.digest').filter({ hasText: /^wallet:/ })
+  const firstAddress = await recipient.innerText()
+  await click(author, '更換合成地址')
+  await author.getByText(firstAddress, { exact: true }).waitFor({ state: 'detached' })
+  await click(editor, '更新')
+  await editor.getByText(await recipient.innerText(), { exact: true }).waitFor({ state: 'attached' })
+  assert.equal(await simulation.count(), 0)
+  await click(editor, '稿件清單')
+  await staffQuery.fill('Merkle')
+  await staffFilter.selectOption('Published')
+  await editor.locator('.row').first().click()
+  await editor.getByText('模擬稿費 v2', { exact: true }).click()
+  await click(editor, '模擬領取')
+  await simulation.waitFor()
+  // Expire the session immediately before a write, without going through a dashboard refresh.
+  const sessions = new Store(tmp)
+  sessions.run("DELETE FROM sessions WHERE name='editor'")
+  sessions.close()
+  checkingExpiry.add(editor)
+  await click(editor, '計算評級')
+  await visible(editor, '請重新登入')
+  checkingExpiry.delete(editor)
+  assert.equal(await editor.getByLabel('帳號').inputValue(), '')
+  await editor.getByLabel('帳號').fill('editor')
+  await editor.locator('[type=password]').fill(password)
+  await click(editor, '登入')
+  assert.equal(await staffQuery.inputValue(), '')
+  assert.equal(await staffFilter.inputValue(), '')
+  await editor.locator('.row').first().click()
+  await visible(editor, '揭露與權利資料')
+  assert.equal(await simulation.count(), 0)
   await editor.getByText('官方內容工作', { exact: true }).click()
   await click(editor, '建立動畫草案')
   editor.on('dialog', (d) => d.accept())
@@ -470,8 +569,9 @@ try {
   // The parked draft still has its own key and credit. Open it in two
   // author tabs, then make prior publication mandatory while one tab is stale.
   await second.getByLabel(/已檢查內文/).check()
-  await click(second, '送出投稿')
-  await visible(second, '待分派')
+  await submitWithFailedRead(second, '送出投稿', 'submit', '待分派')
+  await button(second, '另寫新稿').waitFor()
+  assert.equal(await button(second, '回到未送出的新稿').count(), 0)
   await click(editor, '稿件清單')
   await click(editor, '更新')
   await editor.locator('.row').filter({ hasText: '待續新稿' }).click()
@@ -529,7 +629,7 @@ try {
   assert.deepEqual([...errors], [])
   assert.ok(logs.every((x) => ![invite, password, 'Merkle', 'referee'].some((v) => x.includes(v))))
   console.log(
-    'Local browser OK: stale snapshot, write retries, recovery, concurrent drafts, prior publication, passkey, revision, approval, consent, publication, simulated payment, animation, search, desktop + mobile. No external page requests.',
+    'Local browser OK. Covered snapshot recovery, write and read retries, draft isolation, glossary changes, discussions, passkey and session expiry, approval, consent, publication, simulated payments, animation, live and offline search, desktop and mobile. No external page requests.',
   )
 } catch (e) {
   console.error(errors, logs.slice(-4))

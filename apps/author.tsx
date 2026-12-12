@@ -100,18 +100,34 @@ async function imageAsset(file: File, index: number) {
 function keepPrior(draft: Draft, base?: Draft): Draft {
   return base?.prior && !draft.prior ? { ...draft, prior: true, source: base.source } : draft
 }
+type Receipt = { kit: Kit; message: string }
 function Author() {
   const [terms, setTerms] = useState<Term[]>([])
-  useEffect(() => {
-    fetch('/api/glossary', { credentials: 'omit' })
-      .then((r) => r.json())
-      .then(setTerms)
-      .catch(() => {})
-  }, [])
   const [drafts, saveDrafts] = useState<Record<string, Draft>>({}),
     [mode, modeSet] = useState('撰寫'),
     [row, load] = useState<Row | null>(null),
     [edit, toggle] = useState<number | null>(null)
+  const [receipt, acknowledge] = useState<Receipt | null>(null)
+  // Keep the last usable dictionary if a refresh fails. Ignore responses from
+  // older visits so that a slow request cannot undo a later approval or rollback.
+  const glossary = useRef<AbortController | null>(null)
+  async function refreshTerms() {
+    glossary.current?.abort()
+    const controller = new AbortController()
+    glossary.current = controller
+    const response = await fetch('/api/glossary', {
+      credentials: 'omit',
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+    const value = response.ok && (await response.json())
+    if (!Array.isArray(value)) throw Error('無法取得詞典，請稍後重試')
+    if (!controller.signal.aborted) setTerms(value)
+  }
+  useEffect(() => {
+    refreshTerms().catch(() => {})
+    return () => glossary.current?.abort()
+  }, [row, edit])
   // Keep drafts in this tab only. Reading or replying can advance row.version
   // without changing the manuscript revision the local edits were based on.
   const draftKey = row ? row.id + '/' + (edit ?? row.revision.seq) : 'new'
@@ -151,8 +167,18 @@ function Author() {
     })
     toggle(null)
   }
+  const credit = useRef<Credit | null>(null)
+  function consumeSubmission() {
+    credit.current = null
+    code('')
+    saveKit(null)
+    confirm(false)
+    attested(false)
+  }
   const refresh = async (k: Kit) => {
     const r = await send<Row>(k, readCommand({ id: k.id, version: 0 }))
+    if (r.id !== k.id || !r.revision) throw Error('稿件進度回應不完整')
+    acknowledge(null)
     load(r)
     toggle(null)
     open(false)
@@ -200,7 +226,14 @@ function Author() {
     confirm(false)
   }
   const rotation = useRef<{ base: string; k: Kit } | null>(null)
-  const credit = useRef<Credit | null>(null)
+  async function readReceipt(accepted: Receipt) {
+    try {
+      await refresh(accepted.kit)
+    } catch {
+      throw Error('暫時無法讀取進度，請稍後重試。')
+    }
+    setNotice(accepted.message)
+  }
   const submit = () =>
     task(async () => {
       if (draft.ai !== '未使用' && !draft.explanation.trim()) throw Error('請補上 AI 使用說明')
@@ -232,25 +265,24 @@ function Author() {
         row ? { draft, seq: edit } : { invite: credit.current, draft },
         (request) => send(kit, request),
       )
-      await refresh(kit)
+      // Acknowledgement ends the write. Status reads have their own retry
+      // path and cannot spend a second credit or resubmit a revision.
+      const accepted = { kit, message: row ? '新版已送回' : '已收件，請保留復原包' }
+      acknowledge(accepted)
       discard()
-      if (!row) {
-        credit.current = null
-        code('')
-        saveKit(null)
-        confirm(false)
-      }
-      setNotice(row ? '新版已送回' : '已收件，請保留復原包')
+      if (!row) consumeSubmission()
+      await readReceipt(accepted)
     })
   const tools = (
     <>
       <button className="quiet" disabled={busy} onClick={() => open(!restore)}>
         <FileKey2 /> 取回稿件
       </button>
-      {row && (
+      {(row || receipt) && (
         <button
           disabled={busy}
           onClick={() => {
+            acknowledge(null)
             load(null)
             store(null)
             toggle(null)
@@ -281,7 +313,11 @@ function Author() {
           task(async () => {
             const f = file.current?.files?.[0]
             if (!f || f.size > 4096) throw Error('請選擇復原包')
-            await refresh(await decrypt(await f.text(), restorePassword))
+            const restored = await decrypt(await f.text(), restorePassword)
+            await refresh(restored)
+            // A successful manual read can also reconcile an ambiguous submit.
+            // Keep any edits made since then, but never reuse its spent key.
+            if (newKit?.id === restored.id && newKit.key === restored.key) consumeSubmission()
           })
         }
       >
@@ -290,6 +326,20 @@ function Author() {
       <button onClick={() => open(false)}>取消</button>
     </section>
   )
+  if (receipt)
+    return (
+      <Shell tools={tools}>
+        {alert}
+        {restorePanel}
+        <section className="card">
+          <h2>{receipt.message}</h2>
+          <p>稿件已送達，無須再次送出。可在本頁重讀進度，或稍後用復原包取回稿件。</p>
+          <button className="primary" disabled={busy} onClick={() => task(() => readReceipt(receipt))}>
+            <RefreshCw /> 重新讀取進度
+          </button>
+        </section>
+      </Shell>
+    )
   if (row && kit && !edit)
     return (
       <Shell tools={tools}>
@@ -310,6 +360,7 @@ function Author() {
           key={row.id + row.revision.seq}
           r={row}
           terms={terms}
+          busy={busy}
           run={run}
           extra={
             <section className="card">
@@ -319,6 +370,7 @@ function Author() {
               {row.status === 'ChangesRequested' && (
                 <button
                   className="primary wide"
+                  disabled={busy}
                   onClick={() => {
                     const { seq, number, previous, created, root, ...d } = row.revision
                     if (!drafts[draftKey]) update(d)
@@ -334,6 +386,7 @@ function Author() {
                 return (
                   <button
                     key={key}
+                    disabled={busy}
                     onClick={() => {
                       toggle(seq)
                       attested(false)
@@ -633,6 +686,7 @@ function Author() {
             <div className={mode === '並排' ? 'split' : ''}>
               {mode !== '預覽' && (
                 <CodeMirror
+                  key={draftKey}
                   ref={editor}
                   editable={!busy}
                   readOnly={busy}
@@ -655,7 +709,16 @@ function Author() {
               <span>Markdown　·　{Array.from(draft.markdown).length} 字元</span>
               <span>僅存於本頁，離開前請匯出</span>
             </div>
-            <Checks draft={draft} terms={terms} />
+            <Checks
+              draft={draft}
+              terms={terms}
+              onRefresh={() =>
+                task(async () => {
+                  await refreshTerms()
+                  setNotice('詞典已更新')
+                })
+              }
+            />
             {draft.assets.map((a, i) => (
               <section key={a.name}>
                 <Field label={a.name + ' 來源及表彰'}>

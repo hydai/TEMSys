@@ -32,6 +32,7 @@ export class UnconfirmedWrite extends Error {
     super('未收到完整回應，請以相同內容重試')
   }
 }
+class SessionExpired extends Error {}
 export async function post<T>(path: string, data: unknown = {}, token = ''): Promise<T> {
   let r: Response, json
   try {
@@ -52,10 +53,11 @@ export async function post<T>(path: string, data: unknown = {}, token = ''): Pro
     }
     throw e
   }
+  if (token && r.status === 401) throw new SessionExpired('請重新登入')
   if (!r.ok) throw Error(json.error ?? '操作失敗')
   return json as T
 }
-export function useTask() {
+export function useTask(onSessionExpired?: () => void) {
   const [busy, setBusy] = useState(false),
     [error, setError] = useState(''),
     [notice, setNotice] = useState('')
@@ -70,6 +72,7 @@ export function useTask() {
       await fn()
       return true
     } catch (e) {
+      if (e instanceof SessionExpired) onSessionExpired?.()
       setError(e instanceof Error ? e.message : '操作失敗')
       return false
     } finally {
@@ -249,7 +252,7 @@ export function Preview({ draft, selection }: { draft: Draft; selection?: (a: An
     />
   )
 }
-export function Checks({ draft, terms }: { draft: Draft; terms: Term[] }) {
+export function Checks({ draft, terms, onRefresh }: { draft: Draft; terms: Term[]; onRefresh?: () => void }) {
   const issues = useMemo(() => lint(draft, terms), [draft, terms])
   const links = useMemo(() => checkLinks(render(draft)).filter((l) => l.state !== '有效'), [draft])
   return (
@@ -269,6 +272,11 @@ export function Checks({ draft, terms }: { draft: Draft; terms: Term[] }) {
         </p>
       ))}
       <small>詞典與用詞提示供參考，保留審稿裁量。</small>
+      {onRefresh && (
+        <button type="button" className="quiet" onClick={onRefresh}>
+          更新詞典
+        </button>
+      )}
     </details>
   )
 }
@@ -336,10 +344,12 @@ export function Reading({
   staff,
   run,
   terms,
+  busy,
   extra,
 }: {
   r: Row
   staff?: Staff
+  busy: boolean
   run: Run
   terms: Term[]
   extra?: ReactNode
@@ -375,6 +385,7 @@ export function Reading({
       <section className="paper">
         <div className="toolbar">
           <select
+            disabled={busy}
             aria-label="稿件版本"
             value={rev.seq}
             onChange={(e) => {
@@ -394,7 +405,7 @@ export function Reading({
               <button
                 key={m}
                 className={mode === m ? 'on' : ''}
-                disabled={m === '差異' && !prior}
+                disabled={busy || (m === '差異' && !prior)}
                 onClick={() => setMode(m)}
               >
                 {m === '差異' && <GitCompareArrows />}
@@ -409,7 +420,7 @@ export function Reading({
             {rev.byline}　·　{rev.language}　·　{rev.tags.join(' / ')}
           </p>
           {mode === '閱讀' ? (
-            <Preview draft={rev} selection={staff && rev.seq === d.seq ? setAnchor : undefined} />
+            <Preview draft={rev} selection={staff && current && !busy ? setAnchor : undefined} />
           ) : mode === '差異' && prior ? (
             <>
               <pre className="delta">
@@ -487,7 +498,7 @@ export function Reading({
               {anchor ? (
                 <blockquote>
                   {anchor.exact}
-                  <button onClick={() => setAnchor(null)} type="button">
+                  <button disabled={busy} onClick={() => setAnchor(null)} type="button">
                     清除
                   </button>
                 </blockquote>
@@ -495,6 +506,7 @@ export function Reading({
                 <small>在最新稿選取文字，或直接留下全文意見。</small>
               )}
               <textarea
+                disabled={busy}
                 aria-label="審稿意見"
                 required
                 placeholder="留下審稿意見…"
@@ -506,22 +518,32 @@ export function Reading({
                   <input
                     type="checkbox"
                     checked={required && !internal}
-                    disabled={internal}
+                    disabled={busy || internal}
                     onChange={(e) => setRequired(e.target.checked)}
                   />{' '}
                   必要
                 </label>
                 <label>
-                  <input type="checkbox" checked={internal} onChange={(e) => setInternal(e.target.checked)} />{' '}
+                  <input
+                    type="checkbox"
+                    disabled={busy}
+                    checked={internal}
+                    onChange={(e) => setInternal(e.target.checked)}
+                  />{' '}
                   僅內部
                 </label>
-                <button>送出意見</button>
+                <button disabled={busy}>送出意見</button>
               </div>
             </form>
           )}
           <div className="tabs">
             {['全部', '待答', '待確認', '已結案', '需定位'].map((f) => (
-              <button key={f} className={filter === f ? 'on' : ''} onClick={() => setFilter(f)}>
+              <button
+                disabled={busy}
+                key={f}
+                className={filter === f ? 'on' : ''}
+                onClick={() => setFilter(f)}
+              >
                 {f}
               </button>
             ))}
@@ -560,12 +582,13 @@ export function Reading({
                       })
                     }}
                   >
-                    <input name="body" required placeholder="逐項回覆…" />
-                    <button>回覆</button>
+                    <input disabled={busy} name="body" required placeholder="逐項回覆…" />
+                    <button disabled={busy}>回覆</button>
                   </form>
                 )}
                 {reviewing && staff?.role === 'reviewer' && (
                   <button
+                    disabled={busy}
                     onClick={() => run(t.state === 'resolved' ? 'reopen' : 'resolve', { thread: t.id })}
                   >
                     {t.state === 'resolved' ? '重新開啟' : '確認結案'}

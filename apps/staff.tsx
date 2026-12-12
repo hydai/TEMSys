@@ -386,16 +386,22 @@ function Desk() {
   const [name, user] = useState(''),
     [password, pw] = useState(''),
     [query, search] = useState(''),
-    [result, show] = useState(''),
+    [result, show] = useState<{ id: string; version: number; recipient: string; text: string } | null>(null),
     [invite, setInvite] = useState(''),
     [status, filter] = useState('')
   const [token, auth] = useState(() => sessionStorage.getItem('tem.staff') ?? '')
-  const { task, alert, busy, setNotice } = useTask()
+  const { task, alert, busy, setNotice } = useTask(clear)
   const { write, clearWrites } = useWrites()
   function clear() {
     clearWrites()
-    sessionStorage.clear()
+    sessionStorage.removeItem('tem.staff')
     auth('')
+    user('')
+    pw('')
+    search('')
+    filter('')
+    show(null)
+    setNotice('')
     setDb(null)
     load(null)
     setInvite('')
@@ -406,7 +412,6 @@ function Desk() {
       if (current) load(await post<Row>('message', readCommand(current), t))
     } catch (e) {
       load(null)
-      if (e instanceof Error && e.message === '請重新登入') clear()
       throw e
     }
   }
@@ -476,8 +481,13 @@ function Desk() {
       if (info.invite) setInvite(info.invite)
       if (info.filename) download(info.filename, info.content)
       if (info.duplicate) setNotice('原操作已完成，已更新畫面')
-      else if (action === 'simulation')
-        show(info.status + ' · ' + info.count + ' 票 · ' + info.units + ' 最小單位')
+      else if (action === 'simulation' && row?.fixtureRecipient)
+        show({
+          id: row.id,
+          version: row.version,
+          recipient: row.fixtureRecipient,
+          text: info.status + ' · ' + info.count + ' 票 · ' + info.units + ' 最小單位',
+        })
       else setNotice('已更新')
       await refresh(token, row)
     })
@@ -543,10 +553,14 @@ function Desk() {
             {db.staff.name}
           </button>
           <button
+            disabled={busy}
             onClick={() =>
               task(async () => {
-                await post('logout', {}, token)
-                clear()
+                try {
+                  await post('logout', {}, token)
+                } finally {
+                  clear()
+                }
               })
             }
           >
@@ -561,9 +575,10 @@ function Desk() {
           {row ? (
             <button
               className="quiet"
+              disabled={busy}
               onClick={() => {
                 load(null)
-                show('')
+                show(null)
               }}
             >
               <ArrowLeft /> 稿件清單
@@ -594,9 +609,24 @@ function Desk() {
           key={row.id + row.revision.seq}
           r={row}
           terms={db.terms}
+          busy={busy}
           staff={db.staff}
           run={run}
-          extra={<Decisions key={row.version} db={db} r={row} run={run} result={result} />}
+          extra={
+            <Decisions
+              key={row.version}
+              db={db}
+              r={row}
+              run={run}
+              result={
+                result?.id === row.id &&
+                result.version === row.version &&
+                result.recipient === row.fixtureRecipient
+                  ? result.text
+                  : ''
+              }
+            />
+          }
         />
       ) : (
         <div className="columns">
