@@ -1,10 +1,55 @@
-import { mkdirSync, mkdtempSync, existsSync, copyFileSync, symlinkSync, writeFileSync, rmSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  existsSync,
+  copyFileSync,
+  symlinkSync,
+  writeFileSync,
+  rmSync,
+  renameSync,
+} from 'node:fs'
 import { spawnSync } from 'node:child_process'
+import { Hono } from 'hono'
+import { readerFiles } from '../apps/static.ts'
 import { resolve } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { selectSources } from '../packages/selector.ts'
+
+test('a reader download keeps its original size and bytes across a site promotion', async (t) => {
+  mkdirSync('.local', { recursive: true })
+  const dir = mkdtempSync(resolve('.local', 'static-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const promote = (id: string, content: string) => {
+    const path = 'sites/' + id.repeat(32)
+    mkdirSync(resolve(dir, path), { recursive: true })
+    writeFileSync(resolve(dir, path, 'offline.zip'), content)
+    symlinkSync(path, resolve(dir, '.next'))
+    renameSync(resolve(dir, '.next'), resolve(dir, 'site'))
+  }
+  promote('a', 'original')
+  const app = new Hono().use('*', readerFiles(dir))
+  const request = new Request('http://localhost/offline.zip', { headers: { Range: 'bytes=2-' } })
+  // Hono reads Range after stat and before opening the stream. Advance the
+  // symlink at this exact boundary, without relying on thread scheduling.
+  const get = request.headers.get.bind(request.headers)
+  request.headers.get = (name) => {
+    if (name.toLowerCase() === 'range') promote('b', 'replacement')
+    return get(name)
+  }
+  const response = await app.request(request)
+  assert.equal(response.status, 206)
+  assert.equal(response.headers.get('Content-Range'), 'bytes 2-7/8')
+  assert.equal(response.headers.get('Content-Length'), '6')
+  assert.equal(await response.text(), 'iginal')
+  const next = await app.request('/offline.zip')
+  assert.equal(next.headers.get('Content-Length'), '11')
+  assert.equal(await next.text(), 'replacement')
+  symlinkSync('.', resolve(dir, '.next'))
+  renameSync(resolve(dir, '.next'), resolve(dir, 'site'))
+  assert.equal((await app.request('/offline.zip')).status, 503)
+})
 
 test('management CLI can restore the synthetic installation, hold releases and run offline checks', (t) => {
   mkdirSync('.local', { recursive: true })

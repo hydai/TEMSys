@@ -608,6 +608,10 @@ try {
   await offline.locator('.entry').waitFor()
   await click(offline, '找出相關段落')
   await offline.locator('.citation').first().waitFor()
+  writeFileSync(join(extracted, 'search-data.js'), '')
+  await offline.reload()
+  await visible(offline, '無法核對目前公開版本，請稍後再試。')
+  assert.ok(await offline.locator('#entries').isHidden())
 
   const catalog = await newPage(2)
   const live = await fetch(root(2) + '/search.json').then((r) => r.json())
@@ -652,6 +656,27 @@ try {
   await filter.fill('')
   await visible(catalog, '1 篇')
   assert.deepEqual(await catalog.locator('.entry h2').allTextContents(), ['新文章'])
+
+  // Neither the missing data script nor a failed fallback request should
+  // expose the HTML snapshot or prevent the next search from recovering.
+  await catalog.route(
+    '**/search-data.js',
+    (route) => route.fulfill({ contentType: 'text/javascript', body: '' }),
+    { times: 1 },
+  )
+  await catalog.route('**/search.json', (route) => route.fulfill({ json: {} }), { times: 1 })
+  await catalog.reload()
+  await visible(catalog, '無法核對目前公開版本，請稍後再試。')
+  assert.ok(await catalog.locator('#entries').isHidden())
+  await refreshList('新文章', '1 篇')
+  assert.deepEqual(await catalog.locator('.entry h2').allTextContents(), ['新文章'])
+  await catalog.route(
+    '**/search-data.js',
+    (route) => route.fulfill({ contentType: 'text/javascript', body: 'window.temData={}' }),
+    { times: 1 },
+  )
+  await catalog.reload()
+  await visible(catalog, '新文章')
 
   // The parked draft still has its own key and credit. Open it in two
   // author tabs, then make prior publication mandatory while one tab is stale.

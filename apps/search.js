@@ -25,9 +25,12 @@ function same(a, b) {
   return a.index.length === b.index.length && a.index.every((e, i) => e.root === b.index[i].root)
 }
 function updateCatalog(fresh) {
+  if (!Array.isArray(fresh?.index) || !Array.isArray(fresh.glossary)) throw Error()
   const changed = !data || !same(data, fresh)
-  data = fresh
-  if (!changed) return false
+  if (!changed) {
+    data = fresh
+    return false
+  }
   reset()
   const links = fresh.index.map((e) => {
     const link = document.createElement('a')
@@ -47,11 +50,17 @@ function updateCatalog(fresh) {
   entries.replaceChildren(...links)
   if (!links.length) entries.textContent = '還沒有已出刊的文章。'
   document.querySelector('.list-title span').textContent = links.length + ' 篇'
+  data = fresh
   return true
 }
-// The HTML and the data script can straddle a site promotion. Establish
-// the rendered snapshot before using equality to skip later DOM updates.
-updateCatalog(window.temData)
+function unavailable() {
+  reset()
+  data = undefined
+  entries.hidden = true
+  entries.replaceChildren()
+  document.querySelector('.list-title span').textContent = '待核對'
+  answers.textContent = '無法核對目前公開版本，請稍後再試。'
+}
 async function search(ask, version) {
   const q = input.value.toLowerCase().trim()
   const snapshot = await current()
@@ -147,9 +156,7 @@ function requestSearch(ask, delay = 0) {
   const run = () =>
     search(ask, version).catch(() => {
       if (version !== generation) return
-      reset()
-      entries.hidden = true
-      answers.textContent = '無法核對目前公開版本，請稍後再試。'
+      unavailable()
     })
   if (delay) timer = setTimeout(run, delay)
   else run()
@@ -162,4 +169,12 @@ document.querySelector('#ask').onclick = () => requestSearch(true)
 clear.onclick = () => {
   input.value = ''
   requestSearch(false)
+}
+// Install the handlers first so a missing data script cannot disable retries.
+// The HTML may have been fetched just before a promotion or retraction.
+try {
+  updateCatalog(window.temData)
+} catch {
+  unavailable()
+  if (location.protocol !== 'file:') requestSearch(false)
 }

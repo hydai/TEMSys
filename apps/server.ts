@@ -2,7 +2,8 @@ import { serve } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
 import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
-import { join, resolve } from 'node:path'
+import { resolve } from 'node:path'
+import { readerFiles } from './static.ts'
 import { setTimeout as wait } from 'node:timers/promises'
 import { z } from 'zod'
 import { staffPassword } from '../packages/shared.ts'
@@ -146,7 +147,6 @@ if (process.env.TEM_JOB_MODE === 'worker') {
         )
       })
     }
-    const root = mode === 'reader' ? join(dir, 'site') : resolve('dist/' + mode)
     if (mode === 'reader')
       app.use('*', async (c, next) => {
         if (
@@ -157,7 +157,7 @@ if (process.env.TEM_JOB_MODE === 'worker') {
           return c.text('正在核對出版紀錄，暫停提供閱讀與下載。', 503)
         await next()
       })
-    app.use('*', serveStatic({ root }))
+    app.use('*', mode === 'reader' ? readerFiles(dir) : serveStatic({ root: resolve('dist/' + mode) }))
     // Container listeners are only mapped to host loopback by compose.
     serve({ fetch: app.fetch, port, hostname: process.env.TEM_CONTAINER === '1' ? '0.0.0.0' : '127.0.0.1' })
     console.log(mode + ' http://127.0.0.1:' + port)
