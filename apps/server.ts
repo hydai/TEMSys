@@ -53,6 +53,7 @@ function poll() {
 }
 const base = Number(process.env.PORT ?? 4173)
 ensure(db.get('restored') !== 'hold', '復原核對尚未完成')
+ensure(!db.get('isolated-role'), '隔離復原資料不可用於合併服務')
 if (process.env.TEM_JOB_MODE === 'worker') {
   poll()
   setInterval(poll, 3000)

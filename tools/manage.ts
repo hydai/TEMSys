@@ -15,6 +15,7 @@ if (op === 'restore') {
 } else {
   const db = new Store(dir)
   try {
+    ensure(!db.get('isolated-role'), '隔離復原資料不可用於合併服務')
     ensure(db.get('restored') !== 'hold' || op === 'verify' || op === 'resume', '請先核對復原內容')
     switch (op) {
       case 'demo': {
