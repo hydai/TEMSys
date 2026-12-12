@@ -32,6 +32,8 @@ import {
   policy,
   licenseURL,
   randomID,
+  encode,
+  hex,
   eligibility,
   type Draft,
   type Row,
@@ -103,6 +105,10 @@ function editableDraft(draft: Draft, base?: Draft): Draft {
   return base?.prior && !draft.prior ? { ...draft, prior: true, source: base.source } : draft
 }
 type Receipt = { kit: Kit; message: string; rotation?: 'confirmed' | 'pending' }
+async function creditFingerprint(credit: Credit) {
+  const bytes = encode('tem-local-credit-recovery-v1/' + credit.message)
+  return hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)))
+}
 function Author() {
   const [terms, setTerms] = useState<Term[]>([])
   const [drafts, saveDrafts] = useState<Record<string, Draft>>({}),
@@ -155,7 +161,7 @@ function Author() {
     [signed, sign] = useState(false),
     [ready, confirm] = useState(false)
   const kit = row ? activeKit : newKit
-  const { write } = useWrites()
+  const { write, clearWrites } = useWrites()
   const replies = useReplyDrafts(row?.id)
   const { task, busy, alert, setNotice } = useTask()
   const file = useRef<HTMLInputElement>(null)
@@ -174,18 +180,26 @@ function Author() {
     toggle(null)
   }
   const credit = 'credit' in quota ? quota.credit : null
-  // Reconciling a lost submit receipt must not discard a different credit
-  // imported in the meantime. Don't keep discarded bearer tokens alive.
-  const unconfirmed = useRef(new WeakSet<Credit>())
+  // Only this tab can match a random submission operation to a reimported
+  // credit. Do not retain a bearer proof or send the fingerprint to TEM.
+  const unconfirmed = useRef(new Map<string, string>())
   function consumeSubmission(clearCredit: boolean) {
     if (clearCredit) setQuota({ grant: '' })
+    unconfirmed.current.clear()
+    if (newKit) clearWrites(newKit.id)
     saveKit(null)
     confirm(false)
     attested(false)
   }
-  const refresh = async (k: Kit) => {
+  const refresh = async (k: Kit, reconcile = false) => {
     const r = await send<Row>(k, readCommand({ id: k.id, version: 0 }))
     if (r.id !== k.id || !r.revision) throw Error('稿件進度回應不完整')
+    if (reconcile && newKit?.id === k.id && newKit.key === k.key) {
+      const paid = r.submissionOp && unconfirmed.current.get(r.submissionOp)
+      // A legacy or unknown receipt retires the kit but proves nothing
+      // about the current credit. Preserve the draft and any replacement.
+      consumeSubmission(!!credit && !!paid && paid === (await creditFingerprint(credit)))
+    }
     acknowledge(null)
     load(r)
     toggle(null)
@@ -264,6 +278,7 @@ function Author() {
       if (!kit) throw Error('請先下載復原包')
       if (!row && (!ready || !credit)) throw Error('請確認復原包並先領取投稿額度')
       if (stale) throw Error('請核對最新稿版後再送回修訂')
+      const fingerprint = !row && credit ? await creditFingerprint(credit) : null
       await write(
         kit.key,
         row ? 'revise' : 'submit',
@@ -273,7 +288,8 @@ function Author() {
           try {
             return await send(kit, request)
           } catch (error) {
-            if (!row && credit && error instanceof UnconfirmedWrite) unconfirmed.current.add(credit)
+            if (fingerprint && error instanceof UnconfirmedWrite)
+              unconfirmed.current.set(request.op, fingerprint)
             throw error
           }
         },
@@ -328,11 +344,7 @@ function Author() {
             const f = file.current?.files?.[0]
             if (!f || f.size > 4096) throw Error('請選擇復原包')
             const restored = await decrypt(await f.text(), restorePassword)
-            await refresh(restored)
-            // A successful manual read can also reconcile an ambiguous submit.
-            // Keep any edits made since then, but never reuse its spent key.
-            if (newKit?.id === restored.id && newKit.key === restored.key)
-              consumeSubmission(!!credit && unconfirmed.current.has(credit))
+            await refresh(restored, true)
           })
         }
       >

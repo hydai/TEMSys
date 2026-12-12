@@ -170,6 +170,8 @@ test('scope, challenge expiry, tamper, replays, quota, recovery, lock and staff 
   writerAction(db, env)
   assert.throws(() => writerAction(db, env), /失效/)
   assert.deepEqual(writerAction(db, envelope(author, body)), { ok: true, duplicate: true, id: body.id })
+  assert.equal((run(author, 'read') as { submissionOp?: string }).submissionOp, body.op)
+  assert.ok(!('submissionOp' in run('editor', 'read')))
   const b = keypair()
   assert.throws(() => writerAction(db, envelope(b, { ...body, id: randomID() })), /額度/)
   const prior = { ...draft, prior: true, source: 'synthetic' }

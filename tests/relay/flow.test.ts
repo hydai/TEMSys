@@ -301,6 +301,7 @@ test('the browser recovers an interrupted issuance and uses three encrypted cred
   const ready = grants.slice(0, 3).map((_, i) => join(parent, 'credit-' + i + '.json'))
   const pending = join(parent, 'pending.json')
   let external = 0
+  let lostReplacement = false
   try {
     const context = await browser.newContext({ serviceWorkers: 'block' })
     context.setDefaultTimeout(8000)
@@ -322,12 +323,22 @@ test('the browser recovers an interrupted issuance and uses three encrypted cred
       if (url.pathname === '/api/message') {
         const { request } = req.postDataJSON()
         if (request.action === 'submit') {
-          submissions.push(request)
-          if (submissions.length === 1) {
-            const result = await route.fetch({ maxRedirects: 0 })
-            assert.equal(result.status(), 201)
+          if (submissions[0]?.id === request.id) {
+            // No delivery of the second credit. Both writes look ambiguous.
+            lostReplacement = true
             return route.fulfill({ status: 503, json: {} })
           }
+          submissions.push(request)
+          const result = await route.fetch({ maxRedirects: 0 })
+          assert.equal(result.status(), 201)
+          return route.fulfill({ status: 503, json: {} })
+        }
+        if (request.action === 'read' && submissions.length === 3) {
+          // A legacy read cannot identify which submission succeeded.
+          const result = await route.fetch({ maxRedirects: 0 })
+          const row = await result.json()
+          delete row.submissionOp
+          return route.fulfill({ response: result, json: row })
         }
       }
       return route.continue()
@@ -387,23 +398,26 @@ test('the browser recovers an interrupted issuance and uses three encrypted cred
       await p.getByLabel('已保存復原包及密碼').check()
       await p.getByLabel(/已檢查內文/).check()
       await click(p, '送出投稿')
+      await visible(p, '未收到完整回應，請以相同內容重試')
+      p.once('dialog', (dialog) => dialog.accept())
+      await click(p, '清除此頁額度')
+      await loadCredit(p, ready[i === 2 ? 0 : i])
+      await visible(p, '額度已就緒')
       if (i === 2) {
+        await click(p, '送出投稿')
         await visible(p, '未收到完整回應，請以相同內容重試')
-        p.once('dialog', (dialog) => dialog.accept())
-        await click(p, '清除此頁額度')
-        await loadCredit(p, ready[0])
-        await visible(p, '額度已就緒')
-        await click(p, '取回稿件')
-        await p.getByLabel('復原檔').setInputFiles(kit)
-        await p.getByLabel('復原密碼').fill(password)
-        await click(p, '取回稿件與回覆')
+        assert.ok(lostReplacement)
       }
+      await click(p, '取回稿件')
+      await p.getByLabel('復原檔').setInputFiles(kit)
+      await p.getByLabel('復原密碼').fill(password)
+      await click(p, '取回稿件與回覆')
       await visible(p, '待分派')
-      if (i === 2) {
-        await click(p, '回到未送出的新稿')
-        await visible(p, '額度已就緒')
-        assert.ok(await p.getByRole('button', { name: '送出投稿' }).isDisabled())
-      }
+      await click(p, '回到未送出的新稿')
+      await visible(p, '撰寫新稿')
+      // Only the reimported credit matching a known accepted operation is spent.
+      assert.equal(await p.getByText('額度已就緒', { exact: true }).count(), i === 0 ? 0 : 1)
+      assert.ok(await p.getByRole('button', { name: '送出投稿' }).isDisabled())
       const request = submissions.at(-1)!
       assert.deepEqual(request.data.invite, contentsOfPacket(ready[i]).credit)
       ids[i] = request.id
