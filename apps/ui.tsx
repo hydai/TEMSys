@@ -33,7 +33,8 @@ export class UnconfirmedWrite extends Error {
     super('未收到完整回應，請以相同內容重試')
   }
 }
-class SessionExpired extends Error {}
+export class SessionExpired extends Error {}
+export class AccessRevoked extends Error {}
 export async function post<T>(path: string, data: unknown = {}, token = ''): Promise<T> {
   let r: Response, json
   try {
@@ -46,10 +47,19 @@ export async function post<T>(path: string, data: unknown = {}, token = ''): Pro
       body: JSON.stringify(data),
     })
     if (token && r.status === 401) throw new SessionExpired('請重新登入')
+    if (token && (r.status === 403 || r.status === 404)) {
+      if (path === 'overview') throw new SessionExpired('請重新登入')
+      if (path === 'message') {
+        const command = data as Action
+        // A denied action (403) does not by itself revoke read access.
+        if (command.action === 'read' || (command.version > 0 && r.status === 404))
+          throw new AccessRevoked('無法再讀取這篇稿件')
+      }
+    }
     json = await r.json()
     if (r.status >= 500 || !json || typeof json !== 'object') throw Error('伺服器回應異常')
   } catch (e) {
-    if (e instanceof SessionExpired) throw e
+    if (e instanceof SessionExpired || e instanceof AccessRevoked) throw e
     if (path === 'message') {
       const body = data as { action?: string; request?: Action }
       if ((body.request?.action ?? body.action) !== 'read') throw new UnconfirmedWrite()
@@ -146,7 +156,11 @@ export function useWrites() {
       throw e
     }
   }
-  return { write, clearWrites: () => pending.current.clear() }
+  function clearWrites(id?: string) {
+    if (!id) return pending.current.clear()
+    for (const [key, attempt] of pending.current) if (attempt.id === id) pending.current.delete(key)
+  }
+  return { write, clearWrites }
 }
 export function Shell({
   children,

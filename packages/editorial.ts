@@ -251,9 +251,17 @@ export function writerAction(db: Store, input: unknown) {
   return db.tx(() => execute(db, { key }, request))
 }
 export function staffAction(db: Store, token: string, input: unknown) {
-  return db.tx(() => execute(db, db.session(token), actionSchema.parse(input)))
+  return db.tx(() => {
+    const staff = db.session(token)
+    const request = actionSchema.parse(input)
+    const result = execute(db, staff, request)
+    if (request.action === 'read') return result
+    // Bind all staff receipts, including global operations and single-use
+    // results, to the command that actually committed.
+    return { ...result, ok: true, id: request.id, op: request.op }
+  })
 }
-function execute(db: Store, a: Actor, b: Action): unknown {
+function execute(db: Store, a: Actor, b: Action): object {
   const { action, data } = b
   const found = db.getPaper(b.id)
   const scope = (author(a) ? 'writer/' + a.key : 'staff/' + a.name) + '/' + b.id

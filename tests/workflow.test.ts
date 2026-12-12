@@ -15,6 +15,7 @@ import {
 import { join, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
+import { staffReceipt } from '../apps/receipts.ts'
 import { PNG } from 'pngjs'
 import { unzipSync } from 'fflate'
 import { redeem } from '../packages/quota.ts'
@@ -783,6 +784,48 @@ test('reject identifying content and unreviewed glossary entries, validate dupli
   assert.throws(() => run('referee', 'termApproval', { version: 1 }))
 })
 
+test('staff receipts bind operations and validate private, global and single-use results', async (t) => {
+  const { db, users, action, submit, assign, row } = await fixture(t)
+  submit()
+  assign()
+  const request = action('comment', { body: 'private', internal: true, required: false, anchor: null })
+  const ack = staffAction(db, users.referee, request)
+  const paper = row()
+  assert.ok(staffReceipt(request, ack, paper))
+  const replay = staffAction(db, users.referee, request)
+  assert.ok(staffReceipt(request, replay, paper))
+  for (const invalid of [
+    {},
+    { ...ack, ok: false },
+    { ...ack, id: randomID() },
+    { ...ack, op: randomID() },
+    { ...ack, version: request.version + 1 },
+    { ...ack, status: 'unknown' },
+    { ...replay, duplicate: false },
+    { ...replay, invite: 'a'.repeat(43) },
+  ])
+    assert.equal(staffReceipt(request, invalid, paper), undefined)
+  const reply = action('reply', { thread: paper.threads[0].id, body: 'internal' })
+  assert.ok(staffReceipt(reply, staffAction(db, users.editor, reply), paper))
+  const grant = action('invite')
+  const issued = staffAction(db, users.keeper, grant)
+  assert.ok(staffReceipt(grant, issued, null))
+  const duplicate = staffAction(db, users.keeper, grant)
+  assert.ok(staffReceipt(grant, duplicate, null))
+  assert.ok(!('invite' in duplicate))
+  const binding = { ok: true, id: grant.id, op: grant.op }
+  for (const op of ['invite', 'simulation', 'exportMedia', 'vote'])
+    assert.equal(staffReceipt({ ...grant, action: op }, binding, paper), undefined)
+  assert.ok(staffReceipt({ ...grant, action: 'termApproval' }, binding, null))
+  assert.equal(staffReceipt({ ...grant, action: 'staff' }, issued, null), undefined)
+  const file = { ...binding, filename: 'summary.txt', content: 'text' }
+  assert.ok(staffReceipt({ ...grant, action: 'exportMedia', data: { kind: '摘要' } }, file, paper))
+  assert.equal(
+    staffReceipt({ ...grant, action: 'exportMedia', data: { kind: '音訊' } }, file, paper),
+    undefined,
+  )
+})
+
 test('staff password operations reject changed retries without storing a fast verifier', async (t) => {
   const { db, users, action, dir } = await fixture(t)
   const request = action('staff', {
@@ -809,6 +852,7 @@ test('staff password operations reject changed retries without storing a fast ve
       ok: true,
       duplicate: true,
       id: request.id,
+      op: request.op,
     })
   } finally {
     reopened.close()

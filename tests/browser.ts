@@ -87,7 +87,7 @@ async function newPage(n: number, width = 1360) {
   page.on('pageerror', (e) => errors.push(e.name + ' ' + e.message + ' ' + e.stack?.slice(0, 300)))
   page.on('console', (m) => {
     const status = expectedFailures.get(page)
-    if (status && m.location().url === root(1) + '/api/message' && m.text().includes(String(status))) return
+    if (status && m.location().url.startsWith(root(1) + '/api/') && m.text().includes(String(status))) return
     if (m.type() === 'error') errors.push(m.text().slice(0, 200))
   })
   await page.route('**/*', async (route) => {
@@ -140,9 +140,23 @@ async function newPage(n: number, width = 1360) {
         retry.commands.push(cmd)
         retry.nonces.push(envelope.nonce)
         const attempt = retry.commands.length
-        if (attempt === 1 || (cmd.action === 'submit' && attempt <= 4)) {
+        if (
+          attempt === 1 ||
+          (cmd.action === 'submit' && attempt <= 4) ||
+          (cmd.action === 'comment' && attempt <= 4)
+        ) {
           const result = await route.fetch()
           if (!result.ok()) errors.push('Ambiguous write failed before response')
+          if (cmd.action === 'comment') {
+            const ack = await result.json()
+            const wrong = [
+              {},
+              { ...ack, id: '0'.repeat(32) },
+              { ...ack, op: '0'.repeat(32) },
+              { ok: true, id: cmd.id, op: cmd.op, status: '審稿中', version: cmd.version + 1 },
+            ]
+            return route.fulfill({ status: 200, json: wrong[attempt - 1] })
+          }
           if (cmd.action === 'submit') {
             if (
               !(await page.getByLabel('文章標題').isDisabled()) ||
@@ -278,16 +292,23 @@ try {
   await visible(editor, '審稿中')
   const reviewer = await newPage(1)
   await signIn(reviewer, 'referee')
+  const revokedTab = await newPage(1)
+  await signIn(revokedTab, 'referee')
+  await revokedTab.getByLabel('審稿意見').fill('撤銷時的私有草稿')
   await editor.getByText('指派與移除審稿人', { exact: true }).click()
   await editor.getByLabel('referee').uncheck()
   await click(editor, '撤銷指派')
   const vacant = editor.getByText('尚未指派審稿人，無法核准定稿。')
   await vacant.waitFor()
   assert.ok(await button(editor, '核准定稿').isDisabled())
-  expectedFailures.set(reviewer, 404)
+  expectedFailures.set(revokedTab, 404)
+  await click(revokedTab, '送出意見')
+  await visible(revokedTab, '無法再讀取這篇稿件')
+  expectedFailures.delete(revokedTab)
+  assert.equal(await revokedTab.getByLabel('審稿意見').count(), 0)
+  assert.equal(await revokedTab.locator('.prose, .row').count(), 0)
   await click(reviewer, '更新')
   await visible(reviewer, '沒有符合的稿件')
-  expectedFailures.delete(reviewer)
   assert.equal(await reviewer.locator('.prose').count(), 0)
   await editor.getByLabel('referee').check()
   await click(editor, '確認指派')
@@ -308,9 +329,24 @@ try {
     })
   await reviewer.locator('form blockquote').waitFor()
   await reviewer.getByLabel('審稿意見').fill('請再說明摘要。')
+  const failRefresh = async (path: string) => {
+    expectedFailures.set(reviewer, 503)
+    await reviewer.route('**/api/' + path, (route) => route.fulfill({ status: 503, json: {} }), { times: 1 })
+    await click(reviewer, '更新')
+    await visible(reviewer, '伺服器回應異常')
+    expectedFailures.delete(reviewer)
+  }
+  await failRefresh('overview')
+  assert.equal(await reviewer.getByLabel('審稿意見').inputValue(), '請再說明摘要。')
+  assert.ok((await reviewer.locator('form blockquote').textContent())?.includes(quote.trim()))
   await click(reviewer, '送出意見')
   await reviewer.locator('.thread').waitFor()
   assert.ok(await button(reviewer, '確認結案').isDisabled())
+  const replyDraft = reviewer.getByPlaceholder('逐項回覆…')
+  await replyDraft.fill('未送出的回覆')
+  await failRefresh('message')
+  assert.equal(await replyDraft.inputValue(), '未送出的回覆')
+  await replyDraft.clear()
   await click(editor, '更新')
   await editor.locator('.thread').waitFor()
   await click(editor, '要求修訂')
@@ -456,11 +492,19 @@ try {
   const commentRetry = loseReply(reviewer, 'comment')
   await reviewer.getByLabel('僅內部').check()
   await reviewer.getByLabel('審稿意見').fill('只應出現一次')
+  for (let i = 0; i < 4; i++) {
+    await click(reviewer, '送出意見')
+    await visible(reviewer, retryText)
+    assert.equal(await reviewer.getByLabel('審稿意見').inputValue(), '只應出現一次')
+  }
+  await reviewer.route('**/api/overview', (route) => route.fulfill({ json: {} }), { times: 1 })
   await click(reviewer, '送出意見')
-  await visible(reviewer, retryText)
-  await click(reviewer, '送出意見')
+  await visible(reviewer, '原操作已完成。讀取進度失敗，請按「更新」重試。')
+  assert.equal(await reviewer.getByLabel('審稿意見').inputValue(), '')
+  await click(reviewer, '更新')
   await reviewer.locator('.thread').filter({ hasText: '只應出現一次' }).waitFor()
-  assert.deepEqual(commentRetry.commands[0], commentRetry.commands[1])
+  assert.equal(commentRetry.commands.length, 5)
+  for (const cmd of commentRetry.commands) assert.deepEqual(cmd, commentRetry.commands[0])
   await checkPrevious(reviewer, '同意本版出刊')
   await click(reviewer, '同意本版出刊')
   await reviewer.getByText(/1 位已同意/).waitFor()
@@ -855,6 +899,18 @@ try {
   }
   const keeper = await manageAccount('keeper')
   const steward = await manageAccount('steward')
+  const displayedCode = keeper.locator('.digest')
+  await click(keeper, '產生額度')
+  await visible(keeper, '已更新')
+  assert.match(await displayedCode.innerText(), /^[A-Za-z0-9_-]{43}$/)
+  const invitationRetry = loseReply(keeper, 'invite')
+  await click(keeper, '產生額度')
+  await visible(keeper, retryText)
+  assert.equal(await displayedCode.textContent(), '')
+  await click(keeper, '產生額度')
+  await visible(keeper, '額度已產生，但邀請碼只顯示一次，無法重新取得。')
+  assert.equal(await displayedCode.textContent(), '')
+  assert.deepEqual(invitationRetry.commands[0], invitationRetry.commands[1])
   await keeper.getByLabel('啟用帳號').uncheck()
   await click(keeper, '儲存權限')
   await keeper.locator('.accountline').filter({ hasText: 'trainee' }).getByText(/停用/).waitFor()

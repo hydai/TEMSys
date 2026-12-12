@@ -12,10 +12,22 @@ import {
   LogOut,
   ListChecks,
 } from 'lucide-react'
-import { statuses, roles, type Row, type Staff, type Term, eligibility } from '../packages/shared.ts'
+import {
+  statuses,
+  roles,
+  type Action,
+  type Row,
+  type Staff,
+  type Term,
+  eligibility,
+} from '../packages/shared.ts'
 import { selectSources } from '../packages/selector.ts'
 import { download } from './keys.ts'
+import { staffReceipt } from './receipts.ts'
 import {
+  AccessRevoked,
+  SessionExpired,
+  UnconfirmedWrite,
   Reading,
   Field,
   Shell,
@@ -143,7 +155,9 @@ function Admin({ db, run, invite, busy }: { db: Dashboard; run: Run; invite: str
         <section className="card">
           <h2>單次匿名額度</h2>
           <p>僅顯示一次，不記錄領取者。</p>
-          <button onClick={() => run('invite')}>產生額度</button>
+          <button disabled={busy} onClick={() => run('invite')}>
+            產生額度
+          </button>
           <p className="digest">{invite}</p>
         </section>
         <section className="card">
@@ -441,13 +455,57 @@ function Desk() {
     load(null)
     setInvite('')
   }
-  async function refresh(t: string, current?: Row | null) {
+  function forgetPaper(id: string) {
+    load(null)
+    show(null)
+    clearWrites(id)
+    setDb(
+      (d) =>
+        d && {
+          ...d,
+          rows: d.rows.filter((r) => r.id !== id),
+          notifications: d.notifications.filter((n) => n.id !== id),
+        },
+    )
+  }
+  async function message<T>(request: Action, t: string) {
     try {
-      setDb(await post<Dashboard>('overview', {}, t))
-      if (current) load(await post<Row>('message', readCommand(current), t))
+      return await post<T>('message', request, t)
     } catch (e) {
-      load(null)
+      if (e instanceof AccessRevoked) forgetPaper(request.id)
       throw e
+    }
+  }
+  async function refresh(t: string, current?: Row | null, acknowledged = false) {
+    try {
+      const overview = await post<Dashboard>('overview', {}, t)
+      if (
+        !overview.staff ||
+        ![
+          overview.rows,
+          overview.terms,
+          overview.people,
+          overview.notifications,
+          overview.audit,
+          overview.reports,
+        ].every(Array.isArray)
+      )
+        throw Error('伺服器回應異常')
+      setDb(overview)
+      if (!current) return
+      if (!overview.rows.some((r) => r.id === current.id)) {
+        forgetPaper(current.id)
+        throw new AccessRevoked('無法再讀取這篇稿件')
+      }
+      const paper = await message<Row>(readCommand(current), t)
+      if (paper.id !== current.id || !paper.revision || !Array.isArray(paper.threads))
+        throw Error('伺服器回應異常')
+      load(paper)
+    } catch (e) {
+      if (!acknowledged || e instanceof SessionExpired || e instanceof AccessRevoked) throw e
+      // The write already committed. A failed follow-up read must not invite
+      // submitting the same internal comment again with a fresh operation ID.
+      setNotice((notice) => (notice || '操作已完成') + '。讀取進度失敗，請按「更新」重試。')
     }
   }
   useEffect(() => {
@@ -481,6 +539,7 @@ function Desk() {
   const run: Run = (action, payload = {}) =>
     task(async () => {
       if (!db) return
+      if (action === 'invite') setInvite('')
       const { row: target, ...data } = payload
       const generate = async (): Promise<Record<string, unknown>> => {
         if (action === 'delay') return { followUp: Date.now() + 72 * 3600_000 }
@@ -501,22 +560,19 @@ function Desk() {
         action,
         (target as Row) ?? row,
         data,
-        (request) =>
-          post<{
-            duplicate?: boolean
-            invite?: string
-            status: string
-            units: string
-            count: number
-            filename?: string
-            content: string
-          }>('message', request, token),
+        async (request) => {
+          const result = await message<unknown>(request, token)
+          const receipt = staffReceipt(request, result, row)
+          if (!receipt) throw new UnconfirmedWrite()
+          return receipt
+        },
         generate,
       )
-      if (info.invite) setInvite(info.invite)
-      if (info.filename) download(info.filename, info.content)
-      if (info.duplicate) setNotice('原操作已完成，已更新畫面')
-      else if (action === 'simulation' && row?.fixtureRecipient)
+      if ('invite' in info) setInvite(info.invite)
+      if ('filename' in info) download(info.filename, info.content)
+      if ('duplicate' in info)
+        setNotice(action === 'invite' ? '額度已產生，但邀請碼只顯示一次，無法重新取得。' : '原操作已完成')
+      else if ('units' in info && row?.fixtureRecipient)
         show({
           id: row.id,
           version: row.version,
@@ -524,7 +580,7 @@ function Desk() {
           text: info.status + ' · ' + info.count + ' 票 · ' + info.units + ' 最小單位',
         })
       else setNotice('已更新')
-      await refresh(token, row)
+      await refresh(token, row, true)
     })
   if (!db)
     return (

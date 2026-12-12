@@ -55,7 +55,9 @@
 | 工作人員 `POST /api/overview`、`/api/message` | 以 `X-Tem-Token` 驗證，分別查詢清單或送出命令。管理員僅能查看稿件代號及管理資料 |
 | 閱讀站 | 靜態檔案及健康檢查，沒有投稿或編輯寫入介面 |
 
-命令及各自的資料驗證集中在 [editorial.ts](../packages/editorial.ts)。投稿用 `submit`，分派用 `assign`，接著可用 `comment`、`return`、`reply`、`revise`、`resolve`、`vote`、`accept`、`consent`、`schedule`。工作行程接手後才可能進入 Published。API 範例與預期值可直接參考[整合測試](../tests/workflow.test.ts)。
+命令及各自的資料驗證集中在 [editorial.ts](../packages/editorial.ts)。投稿用 `submit`，分派用 `assign`，撤銷指派用 `unassign`，其 `reviewers` 列出要移除的人員。接著可用 `comment`、`return`、`reply`、`revise`、`resolve`、`vote`、`accept`、`consent`、`schedule`。工作行程接手後才可能進入 Published。API 範例與預期值可直接參考[整合測試](../tests/workflow.test.ts)。
+
+工作人員的 `/api/message` 寫入回執必須有 `ok: true`、相符的 `id` 與 `op`。[編輯室回執檢查](../apps/receipts.ts)另核對各操作的結果。一般逐稿寫入回傳狀態及遞增後的版本，內部操作維持原版本。邀請、試算與匯出各有專屬資料。重送僅回傳識別欄位及 `duplicate: true`。確認寫入後若讀取失敗，按「更新」只重讀進度。
 
 建立回傳 201，排程及撤稿回傳 202，查詢與同步操作回傳 200。未通過驗證為 401，越權為 403，跨稿與不存在同為 404。版本、狀態或同碼不同內容衝突為 409，欄位錯誤為 422，超額為 429。當前權限通過後，相同操作碼與內容回傳 `duplicate` 確認，須讀回最新狀態。秘密值不因重送而再次顯示。`useWrites` 在分頁記憶體以角色、命令、稿件、版本和輸入的摘要比對未確認寫入，保留原始 ID、操作碼及自動產生的欄位。作者重送時另取挑戰及簽署請求，選填的文章發表簽章維持不變。工作人員登出時清除重試資料。
 
