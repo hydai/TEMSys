@@ -12,7 +12,7 @@ import {
   existsSync,
   writeFileSync,
 } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
 import { staffReceipt } from '../apps/receipts.ts'
@@ -1314,6 +1314,37 @@ test('manual publication and mirror commands honor the worker lease', async (t) 
   }
   work(db)
   assert.equal(row().status, 'Published')
+})
+
+test('standalone rebuilds distribute only the original reader assets', async (t) => {
+  const { db, dir, tmp } = await fixture(t)
+  buildSite(db)
+  const source = join(tmp, 'source-copy')
+  const out = join(tmp, 'rebuilt')
+  const archive = unzipSync(readFileSync(join(dir, 'site', 'source.zip')))
+  for (const [name, bytes] of Object.entries(archive)) {
+    const file = resolve(source, name)
+    assert.ok(file.startsWith(source + '/'))
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, bytes)
+  }
+  const extras = ['reader/private.txt', 'reader/fonts/unlisted.woff2']
+  for (const file of extras) writeFileSync(join(source, file), 'LOCAL_ONLY')
+  const rebuild = (target: string) =>
+    execFileSync(process.execPath, ['reader/rebuild.mjs', db.get('public')!, target], {
+      cwd: source,
+      stdio: 'pipe',
+    })
+  rebuild(out)
+  assert.equal(readerDigest(join(out, 'reader')), readerDigest('dist/reader'))
+  for (const name of ['source.zip', 'offline.zip']) {
+    const files = unzipSync(readFileSync(join(out, name)))
+    for (const file of extras) assert.ok(!(file in files))
+    assert.ok(files['reader/rebuild.mjs'] && files['reader/NOTICE.txt'])
+  }
+  for (const file of extras) assert.equal(readFileSync(join(source, file), 'utf8'), 'LOCAL_ONLY')
+  writeFileSync(join(source, 'reader/search.js'), 'changed')
+  assert.throws(() => rebuild(join(tmp, 'changed')), /閱讀器檔案不符/)
 })
 
 test('reader builds and both downloads exclude ignored files from the shared checkout', async (t) => {

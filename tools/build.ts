@@ -45,6 +45,7 @@ for (const mode of ['author', 'staff', 'reader']) {
     })
     const reader = await build({
       entryPoints: ['apps/reader.ts'],
+      write: false,
       metafile: true,
       platform: 'node',
       format: 'esm',
@@ -57,6 +58,12 @@ for (const mode of ['author', 'staff', 'reader']) {
       },
     })
     writeFileSync(folder + '/NOTICE.txt', notices({ ...search.metafile.inputs, ...reader.metafile.inputs }))
+    // Bind the exact distribution to the builder that readers verify separately.
+    const assets = list(folder).map((file) => [file, sha(readFileSync(join(folder, file)))])
+    writeFileSync(
+      folder + '/rebuild.mjs',
+      'const TEM_READER_ASSETS = ' + JSON.stringify(assets) + ';\n' + reader.outputFiles[0].text,
+    )
     writeFileSync('dist/reader.sha256', readerDigest(folder))
     continue
   }

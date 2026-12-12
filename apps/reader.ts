@@ -7,12 +7,20 @@ import { escape, render } from '../packages/render.ts'
 import { canonical, licenseURL } from '../packages/shared.ts'
 import { sha } from '../packages/proofs.ts'
 
+// Embedded by tools/build.ts before the builder itself is written.
+declare const TEM_READER_ASSETS: [string, string][]
+
 const [, , key, output, origin = 'https://example.invalid'] = process.argv
 if (!key || !output || existsSync(output) || !/^https?:\/\/[a-zA-Z0-9.-]+(:\d+)?$/.test(origin))
   throw Error('請指定已核對的公鑰、新輸出資料夾與選用的網址')
 const dir = resolve('.'),
   out = resolve(output)
 const { editions, catalog, batch, glossary } = inspect(dir, new Set([key]))
+const assets = TEM_READER_ASSETS.map(([name, digest]) => {
+  const bytes = readFileSync(join(dir, 'reader', name))
+  if (sha(bytes) !== digest) throw Error('閱讀器檔案不符 ' + name)
+  return { name, bytes }
+})
 function write(file: string, data: string | Uint8Array) {
   mkdirSync(dirname(join(out, file)), { recursive: true })
   writeFileSync(join(out, file), data)
@@ -73,7 +81,8 @@ function copy(name: string) {
   mkdirSync(dirname(join(out, name)), { recursive: true })
   copyFileSync(join(dir, name), join(out, name))
 }
-cpSync('reader', join(out, 'reader'), { recursive: true })
+for (const { name, bytes } of assets) write('reader/' + name, bytes)
+write('reader/rebuild.mjs', readFileSync(new URL(import.meta.url)))
 if (existsSync('articles')) cpSync('articles', join(out, 'articles'), { recursive: true })
 write('batch.json', canonical(batch))
 write('README.md', readFileSync('README.md'))
