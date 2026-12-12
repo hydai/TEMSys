@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createDecipheriv, pbkdf2Sync } from 'node:crypto'
+import { createDecipheriv, generateKeyPairSync, pbkdf2Sync } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
@@ -204,7 +204,7 @@ test('two author profiles submit three papers through the isolated relay, then r
   )
   const issuance = received.filter((r) => r.role === 'issuer')
   assert.equal(issuance.length, 3)
-  assert.ok(issuance.every((r) => r.fields.join(',') === 'blinded,grant' && !r.data.length))
+  assert.ok(issuance.every((r) => r.fields.join(',') === 'blinded,grant,issuerId' && !r.data.length))
   const messages = received.filter((r) => r.role === 'editorial' && r.fields.length)
   assert.ok(
     messages.length > 4 && messages.every((r) => r.fields.join(',') === 'key,nonce,request,signature'),
@@ -354,6 +354,13 @@ test('the browser recovers an interrupted issuance and uses three encrypted cred
       if (!i) {
         const saved = await saveCredit(p, pending, false)
         assert.equal(attempts.length, 0)
+        const replacement = generateKeyPairSync('rsa', { modulusLength: 2048 }).publicKey.export({
+          format: 'jwk',
+        })
+        await p.route('**/api/issuer', (route) => route.fulfill({ json: replacement }), { times: 1 })
+        await click(p, '以原請求領取')
+        await visible(p, '簽發公鑰不符')
+        assert.equal(attempts.length, 0)
         await click(p, '以原請求領取')
         await visible(p, '伺服器回應異常')
         assert.deepEqual(JSON.parse(attempts[0]), saved.pending.request)
@@ -380,7 +387,9 @@ test('the browser recovers an interrupted issuance and uses three encrypted cred
       [0, 0, 0, 1, 2],
     )
     assert.ok(
-      received.every((r) => r.role === 'issuer' && r.fields.join(',') === 'blinded,grant' && !r.marker),
+      received.every(
+        (r) => r.role === 'issuer' && r.fields.join(',') === 'blinded,grant,issuerId' && !r.marker,
+      ),
     )
     assert.equal(received.filter((r) => r.issued).length, 3)
     assert.equal(db.papers().length, 0)

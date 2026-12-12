@@ -100,6 +100,29 @@ test('the recovery window ends at the second UTC midnight, even with a recent re
   db.tx(() => spend(db, credit))
 })
 
+test('a changed issuer cannot consume an unused grant prepared with the previous key', async (t) => {
+  const { db, issuer, grant, open } = fixture(t)
+  const prior = db.get('issuer')!
+  const other = open('other')
+  publicIssuer(other)
+  const pending = await prepareCredit(grant, issuer)
+  const unbound = { grant, blinded: pending.request.blinded }
+  await assert.rejects(issue(db, unbound))
+  // A legacy file may be upgraded locally, never an unbound network request.
+  const legacy = { pending: { ...pending, request: unbound } }
+  assert.deepEqual(await restorePacket(legacy, issuer), { pending })
+  await assert.rejects(restorePacket(legacy, publicIssuer(other)), /公鑰/)
+  const signing = issue(db, pending.request)
+  db.set('issuer', other.get('issuer')!)
+  await assert.rejects(signing, /公鑰/)
+  await assert.rejects(issue(db, pending.request), /公鑰/)
+  assert.equal(db.all('SELECT * FROM invites').length, 1)
+  assert.equal(db.all('SELECT * FROM issue_receipts').length, 0)
+  db.set('issuer', prior)
+  const credit = await finishCredit(pending, (request) => issue(db, request))
+  db.tx(() => spend(db, credit))
+})
+
 test('packet validation rejects another issuer, invalid proofs and mixed secrets', async (t) => {
   const { db, issuer, grant, open } = fixture(t)
   const other = open('other')
@@ -111,7 +134,7 @@ test('packet validation rejects another issuer, invalid proofs and mixed secrets
   await assert.rejects(restorePacket({ pending, credit }, issuer))
   await assert.rejects(restorePacket({ credit: { ...credit, grant } }, issuer))
   db.set('issuer', other.get('issuer')!)
-  await assert.rejects(issue(db, pending.request), /其他請求/)
+  await assert.rejects(issue(db, pending.request), /公鑰/)
 })
 
 test('an encrypted checkpoint preserves a pending response without reviving its grant', async (t) => {

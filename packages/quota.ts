@@ -1,6 +1,6 @@
 import { RSABSSA } from '@cloudflare/blindrsa-ts'
 import { z } from 'zod'
-import { encode, keySchema } from './shared.ts'
+import { canonical, encode, hex, keySchema } from './shared.ts'
 
 export const suite = RSABSSA.SHA384.PSS.Randomized()
 export const protocol = 'tem-local-submission-v1'
@@ -24,7 +24,11 @@ const serial = z
       return raw.length === 32 + protocol.length && raw.slice(32) === protocol && btoa(raw) === s
     }),
   )
-export const requestSchema = z.strictObject({ grant: keySchema, blinded: rsaValue })
+export const requestSchema = z.strictObject({
+  grant: keySchema,
+  blinded: rsaValue,
+  issuerId: z.string().regex(/^[a-f0-9]{64}$/),
+})
 export const creditSchema = z.strictObject({ message: serial, proof: rsaValue })
 const pendingSchema = z.strictObject({
   issuer: publicKey,
@@ -40,6 +44,10 @@ type Issue = (request: Pending['request']) => Promise<string>
 function verifier(issuer: JsonWebKey) {
   return crypto.subtle.importKey('jwk', publicKey.parse(issuer), algorithm, true, ['verify'])
 }
+async function issuerId(issuer: JsonWebKey) {
+  const bytes = encode(canonical(publicKey.parse(issuer)))
+  return hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)))
+}
 
 // Persist the client randomness before the first attempt. Only request is
 // ever sent to the issuer, and only the final credit goes to editorial.
@@ -50,12 +58,13 @@ export async function prepareCredit(grant: string, issuer: JsonWebKey): Promise<
   const { blindedMsg, inv } = await suite.blind(key, message)
   return {
     issuer: publicKey.parse(issuer),
-    request: { grant, blinded: encode64(blindedMsg) },
+    request: { grant, blinded: encode64(blindedMsg), issuerId: await issuerId(issuer) },
     message: encode64(message),
     inv: encode64(inv),
   }
 }
 export async function finishCredit(pending: Pending, issue: Issue): Promise<Credit> {
+  if (pending.request.issuerId !== (await issuerId(pending.issuer))) throw Error('簽發公鑰不符')
   const key = await verifier(pending.issuer)
   const result = rsaValue.safeParse(await issue(pending.request))
   if (!result.success) throw Error('簽發回應不完整，請重試原請求')
@@ -68,12 +77,22 @@ export async function finishCredit(pending: Pending, issue: Issue): Promise<Cred
   return { message: pending.message, proof: encode64(signature) }
 }
 export async function restorePacket(value: unknown, issuer: JsonWebKey): Promise<Packet> {
+  // A legacy encrypted packet contains the full issuer key but no key ID.
+  // Reconstruct the binding only after checking that key against the live one.
+  const saved = pendingSchema.extend({ request: requestSchema.partial({ issuerId: true }) })
   const packet = z
-    .union([z.strictObject({ pending: pendingSchema }), z.strictObject({ credit: creditSchema })])
+    .union([z.strictObject({ pending: saved }), z.strictObject({ credit: creditSchema })])
     .parse(value)
   const key = await verifier(issuer)
   if ('pending' in packet) {
-    if (packet.pending.issuer.n !== issuer.n) throw Error('簽發公鑰不符')
+    const { pending } = packet
+    const current = await issuerId(issuer)
+    if (
+      pending.issuer.n !== issuer.n ||
+      (pending.request.issuerId !== undefined && pending.request.issuerId !== current)
+    )
+      throw Error('簽發公鑰不符')
+    return { pending: { ...pending, request: { ...pending.request, issuerId: current } } }
   } else if (!(await suite.verify(key, decode64(packet.credit.proof), decode64(packet.credit.message)))) {
     throw Error('額度簽章無效')
   }

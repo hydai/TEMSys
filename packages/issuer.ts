@@ -20,11 +20,14 @@ export function publicIssuer(db: Store) {
   return { n, e, kty }
 }
 export async function issue(db: Store, input: unknown) {
-  const request = requestSchema.parse(input)
+  const { issuerId, ...request } = requestSchema.parse(input)
   const error = '邀請碼無效、已用於其他請求或已過重試期限'
   const digest = sha(request.grant)
   const keyData = issuer(db)
   const { n, e, kty } = keyData
+  const changed = '簽發公鑰不符'
+  ensure(issuerId === sha(canonical({ n, e, kty })), changed, 409)
+  // Keep the original v1 retry digest. It already commits to the full key.
   const receipt = sha(canonical({ service: 'tem-issue-retry-v1', issuer: { n, e, kty }, request }))
   const canRetry = (now: number) =>
     db.one('SELECT 1 FROM issue_receipts WHERE digest=? AND expires>?', receipt, now)
@@ -36,7 +39,7 @@ export async function issue(db: Store, input: unknown) {
   const key = await crypto.subtle.importKey('jwk', keyData, algorithm, true, ['sign'])
   const sig = await suite.blindSign(key, Buffer.from(request.blinded, 'base64'))
   db.tx(() => {
-    ensure(db.get('issuer') === JSON.stringify(keyData), error)
+    ensure(db.get('issuer') === JSON.stringify(keyData), changed, 409)
     const at = db.clock()
     if (canRetry(at)) return
     ensure(db.run('DELETE FROM invites WHERE digest=?', digest).changes, error)

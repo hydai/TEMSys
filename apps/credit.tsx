@@ -34,7 +34,7 @@ export function CreditPanel({
   }
 
   async function claim() {
-    const packet = await prepare()
+    const packet = 'pending' in quota ? await restorePacket(quota, await issuer()) : await prepare()
     if (!('pending' in packet)) return
     // Keep the exact attempt until the response has been unblinded and verified.
     const credit = await finishCredit(
