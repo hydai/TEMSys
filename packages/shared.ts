@@ -81,6 +81,7 @@ export type Thread = {
   id: string
   seq: number
   anchor: Anchor | null
+  currentAnchor?: Anchor | null
   internal: boolean
   required: boolean
   state: 'open' | 'answered' | 'resolved'
@@ -132,12 +133,22 @@ export type Row = {
   adaptations: {
     id: string
     kind: Medium
+    version?: number
     root: string
     state: 'pending' | 'approved' | 'cancelled'
     content: string
   }[]
 }
 export type Staff = { name: string; role: Role; active: boolean }
+export const replySchema = z.strictObject({ thread: id, body: text() })
+export const termSchema = z.strictObject({
+  from: text(64),
+  to: text(64),
+  language: draftSchema.shape.language,
+  context: text(150),
+  exceptions: z.array(text(50)).max(10),
+  aliases: z.array(text(64)).max(10),
+})
 export type Term = {
   from: string
   to: string

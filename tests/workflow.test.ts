@@ -12,6 +12,7 @@ import { keypair, sha, signed, checkRelease, pack, tree, included, zkCount } fro
 import {
   randomID,
   blank,
+  canonical,
   policy,
   locate,
   releaseMessage,
@@ -217,6 +218,7 @@ test('technical review, internal discussions, delayed reminders and stale writer
   writerAction(db, envelope(author, v))
   assert.throws(() => writerAction(db, envelope(author, { ...v, op: randomID() })), /更新/)
   assert.equal(row().threads.at(-1)!.needsAnchor, true)
+  assert.equal(row().threads.at(-1)!.currentAnchor, null)
   assert.equal(row().history[0].markdown, draft.markdown + '\n')
   assign()
   assert.throws(() => run('referee', 'vote'))
@@ -542,10 +544,12 @@ test('author ending a correction cannot replace the published text or restore ca
   work(db)
   const original = row().revision
   run('editor', 'adapt', { kind: '動畫' })
-  const job = { job: row().adaptations[0].id, kind: '動畫', rights: true }
+  const job = { job: row().adaptations[0].id, jobVersion: 1, kind: '動畫', rights: true }
   assert.throws(() => run('editor', 'exportMedia', job))
   run('editor', 'selectMedia', { ...job, indices: [0] })
-  run('editor', 'approveMedia', job)
+  assert.throws(() => run('editor', 'approveMedia', job), /草案/)
+  assert.throws(() => run('editor', 'selectMedia', { ...job, indices: [0] }), /草案/)
+  run('editor', 'approveMedia', { ...job, jobVersion: 2 })
   const output = run('editor', 'exportMedia', job) as { content: string }
   assert.match(output.content, /@keyframes/)
   assert.match(output.content, /CC BY-SA 4.0/)
@@ -607,4 +611,66 @@ test('reject identifying content and unreviewed glossary entries, validate dupli
   })
   assert.equal(db.terms().length, 0)
   assert.throws(() => run('referee', 'termApproval', { version: 1 }))
+})
+
+test('staff password operations reject changed retries without storing a fast verifier', async (t) => {
+  const { db, users, action, dir } = await fixture(t)
+  const request = action('staff', {
+    name: 'trainee',
+    role: 'reviewer',
+    active: true,
+    password: 'sample-passphrase',
+  })
+  const send = (b = request) => staffAction(db, users.keeper, b)
+  send()
+  const stored = db.one<{ digest: string }>('SELECT digest FROM operations WHERE op=?', request.op)!
+  assert.notEqual(stored.digest, sha(canonical(request)))
+  assert.equal((send() as { duplicate: boolean }).duplicate, true)
+  assert.throws(() => send({ ...request, data: { ...request.data, password: 'other-passphrase' } }), /已變更/)
+  db.run('UPDATE operations SET digest=? WHERE op=?', sha(canonical(request)), request.op)
+  db.db.exec('PRAGMA user_version=1')
+  const reopened = new Store(dir, db.clock)
+  try {
+    assert.notEqual(
+      reopened.one<{ digest: string }>('SELECT digest FROM operations WHERE op=?', request.op)!.digest,
+      sha(canonical(request)),
+    )
+    assert.deepEqual(staffAction(reopened, users.keeper, request), {
+      ok: true,
+      duplicate: true,
+      id: request.id,
+    })
+  } finally {
+    reopened.close()
+  }
+})
+test('revoking a reviewer cancels scheduled publication with audit, author and editor notifications', async (t) => {
+  const { db, id, row, run, users, ready, tick } = await fixture(t)
+  ready()
+  const before = row()
+  tick(1000)
+  run('keeper', 'staff', { name: 'referee', active: false, role: 'reviewer' })
+  const after = row()
+  assert.equal(after.status, 'InReview')
+  assert.equal(after.consent, undefined)
+  assert.equal(after.scheduled, 0)
+  assert.ok(after.updated > before.updated)
+  assert.match(after.inbox[0].message, /取消/)
+  assert.ok(db.one("SELECT 1 FROM audit WHERE id=? AND state='InReview' AND actor='keeper'", id))
+  work(db)
+  assert.ok(overview(db, db.session(users.editor)).notifications.some((n) => n.message.includes('取消')))
+})
+test('unique moved quotes keep both original and current Unicode positions', async (t) => {
+  const { draft, submit, run, row, author, assign } = await fixture(t)
+  submit({ ...draft, markdown: '甲乙丙' })
+  assign()
+  const anchor = { start: 1, end: 2, exact: '乙', prefix: '甲', suffix: '丙' }
+  run('referee', 'comment', { anchor, required: true, internal: false, body: '請補上前言' })
+  run('editor', 'return')
+  run(author, 'reply', { thread: row().threads[0].id, body: '已加前言' })
+  run(author, 'revise', { seq: 1, draft: { ...draft, markdown: '🌳序言\n\n甲乙丙' } })
+  const thread = row().threads[0]
+  assert.deepEqual(thread.anchor, anchor)
+  assert.deepEqual(thread.currentAnchor, { ...anchor, start: 5, end: 6 })
+  assert.equal(thread.needsAnchor, false)
 })

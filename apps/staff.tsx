@@ -314,7 +314,11 @@ function Decisions({ db, r, run, result }: { db: Dashboard; r: Row; run: Run; re
                     </p>
                     <pre>{j.content}</pre>
                     {j.state === 'pending' && (
-                      <button onClick={() => run('selectMedia', { kind: j.kind, job: j.id })}>
+                      <button
+                        onClick={() =>
+                          run('selectMedia', { kind: j.kind, job: j.id, jobVersion: j.version ?? 1 })
+                        }
+                      >
                         使用裝置端 AI 選段
                       </button>
                     )}
@@ -322,7 +326,12 @@ function Decisions({ db, r, run, result }: { db: Dashboard; r: Row; run: Run; re
                       <button
                         onClick={() =>
                           window.confirm('已取得所有素材的對應權利？') &&
-                          run('approveMedia', { kind: j.kind, job: j.id, rights: true })
+                          run('approveMedia', {
+                            kind: j.kind,
+                            job: j.id,
+                            jobVersion: j.version ?? 1,
+                            rights: true,
+                          })
                         }
                       >
                         核准本機草案
@@ -637,6 +646,9 @@ function Desk() {
                     <small>
                       {t.context} · v{t.version}
                     </small>
+                    <p>語言　{t.language}</p>
+                    <p>同義詞　{t.aliases.join('、') || '無'}</p>
+                    <p>例外　{t.exceptions.join('、') || '無'}</p>
                     <button
                       onClick={() => run(t.approved ? 'termRevert' : 'termApproval', { version: t.version })}
                     >

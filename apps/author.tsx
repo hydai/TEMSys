@@ -27,6 +27,8 @@ import {
   media,
   blank,
   draftSchema,
+  replySchema,
+  termSchema,
   policy,
   licenseURL,
   randomID,
@@ -90,10 +92,20 @@ function Author() {
       .then(setTerms)
       .catch(() => {})
   }, [])
-  const [draft, set] = useState<Draft>(blank()),
+  const [drafts, saveDrafts] = useState<Record<string, Draft>>({}),
     [mode, modeSet] = useState('撰寫'),
     [row, load] = useState<Row | null>(null),
-    [edit, toggle] = useState(false)
+    [edit, toggle] = useState<number | null>(null)
+  // Keep drafts in this tab only. Reading or replying can advance row.version
+  // without changing the manuscript revision the local edits were based on.
+  const draftKey = row ? row.id + '/' + (edit ?? row.revision.seq) : 'new'
+  const draft = drafts[draftKey] ?? blank()
+  const stale = !!row && (edit !== row.revision.seq || row.status !== 'ChangesRequested')
+  const otherBases = row
+    ? Object.keys(drafts).filter(
+        (k) => k.startsWith(row.id + '/') && (k !== draftKey || row.status !== 'ChangesRequested'),
+      )
+    : []
   const [restore, open] = useState(false),
     [kit, store] = useState<Kit | null>(null),
     [pass, secret] = useState(''),
@@ -106,11 +118,20 @@ function Author() {
   const { task, busy, alert, setNotice } = useTask()
   const file = useRef<HTMLInputElement>(null)
   const editor = useRef<import('@uiw/react-codemirror').ReactCodeMirrorRef>(null)
-  const update = (value: Partial<Draft>) => set((current) => ({ ...current, ...value }))
+  const update = (value: Partial<Draft>) =>
+    saveDrafts((current) => ({ ...current, [draftKey]: { ...(current[draftKey] ?? blank()), ...value } }))
+  function discard() {
+    saveDrafts((current) => {
+      const next = { ...current }
+      delete next[draftKey]
+      return next
+    })
+    toggle(null)
+  }
   const refresh = async (k: Kit) => {
     const r = await send<Row>(k, command('read', { id: k.id, version: 0 }))
     load(r)
-    toggle(false)
+    toggle(null)
     open(false)
     store(k)
     choose('')
@@ -120,6 +141,12 @@ function Author() {
   const run: Run = (action, data) =>
     task(async () => {
       if (!kit || !row) return
+      const schema = action === 'reply' ? replySchema : action === 'term' ? termSchema : null
+      if (schema) {
+        const checked = schema.safeParse(data)
+        if (!checked.success) throw Error('請檢查欄位與身分資訊，內容尚未送出')
+        data = checked.data
+      }
       await send(kit, command(action, row, data))
       await refresh(kit)
     })
@@ -164,10 +191,12 @@ function Author() {
           async (req) => (await post<{ signature: string }>('issue', req)).signature,
         )
       }
+      if (stale) throw Error('請核對最新稿版後再送回修訂')
       const cmd = row
-        ? command('revise', row, { draft, seq: row.revision.seq })
+        ? command('revise', row, { draft, seq: edit })
         : command('submit', { id: kit.id, version: 0 }, { invite: credit.current, draft })
       await send(kit, cmd)
+      discard()
       credit.current = null
       code('')
       await refresh(kit)
@@ -178,7 +207,16 @@ function Author() {
       <button className="quiet" onClick={() => open(!restore)}>
         <FileKey2 /> 取回稿件
       </button>
-      {row && <button onClick={() => location.reload()}>另寫新稿</button>}
+      {row && (
+        <button
+          onClick={() => {
+            if (!Object.keys(drafts).length || window.confirm('另寫新稿將清除本頁未送出的草稿，確定繼續？'))
+              location.reload()
+          }}
+        >
+          另寫新稿
+        </button>
+      )}
     </>
   )
   const restorePanel = restore && (
@@ -221,7 +259,7 @@ function Author() {
           </button>
         </div>
         <Reading
-          key={row.revision.seq}
+          key={row.id + row.revision.seq}
           r={row}
           terms={terms}
           run={run}
@@ -235,14 +273,28 @@ function Author() {
                   className="primary wide"
                   onClick={() => {
                     const { seq, number, previous, created, root, ...d } = row.revision
-                    set(d)
-                    toggle(true)
+                    if (!drafts[draftKey]) update(d)
+                    toggle(seq)
                     attested(false)
                   }}
                 >
-                  撰寫新版 <ArrowRight />
+                  {drafts[draftKey] ? '繼續修訂' : '撰寫新版'} <ArrowRight />
                 </button>
               )}
+              {otherBases.map((key) => {
+                const seq = Number(key.split('/')[1])
+                return (
+                  <button
+                    key={key}
+                    onClick={() => {
+                      toggle(seq)
+                      attested(false)
+                    }}
+                  >
+                    檢視以第 {seq} 版為基礎的草稿
+                  </button>
+                )
+              })}
               {row.status === 'Accepted' && !row.consent && (
                 <>
                   <p>
@@ -397,7 +449,7 @@ function Author() {
         <div className="inline">
           <button
             onClick={() => {
-              if (!draft.markdown || window.confirm('以範例替換本機草稿？')) set(sample)
+              if (!draft.markdown || window.confirm('以範例替換本機草稿？')) update(sample)
             }}
           >
             <BookOpen /> 載入範例
@@ -671,11 +723,53 @@ function Author() {
               <input type="checkbox" checked={attest} onChange={(e) => attested(e.target.checked)} />{' '}
               已檢查內文、插圖及署名，只含合成資料
             </label>
-            <button className="primary wide" disabled={busy || !kit} onClick={submit}>
+            {row && stale && (
+              <>
+                <p>
+                  這份草稿以第 {edit} 版為基礎。目前為第 {row.revision.seq} 版，暫停送出。
+                </p>
+                <details>
+                  <summary>核對目前稿件</summary>
+                  <h3>{row.revision.title}</h3>
+                  <Preview draft={row.revision} />
+                </details>
+                {row.status === 'ChangesRequested' && (
+                  <button
+                    onClick={() => {
+                      const key = row.id + '/' + row.revision.seq
+                      if (!window.confirm('已核對新版？這會以目前草稿取代該版在本頁的草稿，不會自動送出。'))
+                        return
+                      saveDrafts((current) => {
+                        const next = { ...current, [key]: draft }
+                        delete next[draftKey]
+                        return next
+                      })
+                      toggle(row.revision.seq)
+                      attested(false)
+                    }}
+                  >
+                    改以目前稿版為基礎
+                  </button>
+                )}
+              </>
+            )}
+            <button className="primary wide" disabled={busy || !kit || stale} onClick={submit}>
               {row ? '送回修訂' : '送出投稿'}
               <ArrowRight />
             </button>
-            {row && <button onClick={() => toggle(false)}>回到審稿進度</button>}
+            {row && (
+              <>
+                <button onClick={() => toggle(null)}>回到審稿進度</button>
+                <button
+                  className="danger"
+                  onClick={() => {
+                    if (window.confirm('確定捨棄本頁這份未送出的草稿？')) discard()
+                  }}
+                >
+                  捨棄本機草稿
+                </button>
+              </>
+            )}
           </section>
         </aside>
       </div>

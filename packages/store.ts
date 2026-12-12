@@ -1,6 +1,6 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
-import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
+import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
+import { mkdirSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { sha } from './proofs.ts'
 import { randomID, type Row, type Role, type Staff, type Term } from './shared.ts'
@@ -23,6 +23,7 @@ export class Store {
   db: DatabaseSync
   dir: string
   clock: () => number
+  private operationKey: Buffer
   constructor(dir: string, clock = Date.now) {
     this.dir = dir
     this.clock = clock
@@ -31,7 +32,7 @@ export class Store {
     this.db.exec(
       `PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;`,
     )
-    if (this.one<{ user_version: number }>('PRAGMA user_version')!.user_version > 1)
+    if (this.one<{ user_version: number }>('PRAGMA user_version')!.user_version > 2)
       throw Error('資料庫版本過新')
     this.db.exec(`BEGIN IMMEDIATE;
  CREATE TABLE IF NOT EXISTS staff(name TEXT PRIMARY KEY,role TEXT NOT NULL,active INTEGER NOT NULL,digest TEXT,salt TEXT,passkey TEXT);
@@ -49,8 +50,35 @@ export class Store {
  CREATE TABLE IF NOT EXISTS terms(version INTEGER PRIMARY KEY AUTOINCREMENT,value TEXT,approved INTEGER DEFAULT 0);
  CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT);
  CREATE TABLE IF NOT EXISTS quotas(bucket TEXT PRIMARY KEY,n INTEGER,expires INTEGER);
- PRAGMA user_version=1;
- COMMIT;`)
+ `)
+    try {
+      // Keep the idempotency key out of SQLite and database snapshots. The write
+      // transaction serializes first startup between the web and job processes.
+      const keyPath = join(dir, 'operations.key')
+      if (!existsSync(keyPath)) writeFileSync(keyPath, randomBytes(32), { mode: 0o600, flag: 'wx' })
+      this.operationKey = readFileSync(keyPath)
+      ensure(this.operationKey.length === 32, '操作驗證金鑰無效')
+      if (this.one<{ user_version: number }>('PRAGMA user_version')!.user_version === 1) {
+        // v1 did not record action types. Protect every old staff digest.
+        for (const row of this.all<{ rowid: number; digest: string }>(
+          "SELECT rowid,digest FROM operations WHERE scope LIKE 'staff/%' AND length(digest)=64",
+        )) {
+          this.run(
+            'UPDATE operations SET digest=? WHERE rowid=?',
+            this.protectOperation(row.digest),
+            row.rowid,
+          )
+        }
+      }
+      this.db.exec('PRAGMA user_version=2; COMMIT;')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      this.db.close()
+      throw error
+    }
+  }
+  protectOperation(digest: string) {
+    return 'hmac:' + createHmac('sha256', this.operationKey).update(digest).digest('hex')
   }
   all<T>(sql: string, ...args: SQLInputValue[]) {
     return this.db.prepare(sql).all(...args) as T[]

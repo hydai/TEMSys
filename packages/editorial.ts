@@ -23,6 +23,8 @@ import {
   signatureSchema,
   statuses,
   text,
+  termSchema,
+  replySchema,
   type Action,
   type Row,
   type Staff,
@@ -45,14 +47,6 @@ const anchorSchema = z.strictObject({
   suffix: z.string().max(120),
   start: z.int().nonnegative(),
   end: z.int().positive(),
-})
-const termSchema = z.strictObject({
-  from: text(64),
-  to: text(64),
-  language: z.enum(['zh-TW', 'en', 'ja', 'other']),
-  context: text(150),
-  exceptions: z.array(text(50)).max(10),
-  aliases: z.array(text(64)).max(10),
 })
 const common = (r: Row) => ({
   id: r.id,
@@ -140,6 +134,14 @@ export function revision(
   for (const asset of d.assets) validatePNG(asset.data)
   return { ...d, seq, number, previous, root: pack(article, d, number, previous).root, created: now }
 }
+function relocateThreads(r: Row) {
+  const body = renderedText(render(r.revision).html)
+  for (const t of r.threads) {
+    if (!t.anchor) continue
+    t.currentAnchor = t.seq === r.revision.seq ? t.anchor : locate(body, t.anchor)
+    t.needsAnchor = !t.currentAnchor
+  }
+}
 function cancelCorrection(r: Row) {
   const release = r.releases.at(-1)!
   const all = [...r.history, r.revision]
@@ -147,6 +149,7 @@ function cancelCorrection(r: Row) {
   ensure(index >= 0, conflict, 409)
   r.history = all.slice(0, index)
   r.revision = all[index]
+  relocateThreads(r)
   r.discarded = [...(r.discarded ?? []), ...all.slice(index + 1)]
   for (const t of r.threads) if (t.seq >= release.seq) t.state = 'resolved'
   r.correction = release.summary
@@ -224,11 +227,10 @@ function execute(db: Store, a: Actor, b: Action): unknown {
   const { action, data } = b
   const found = db.getPaper(b.id)
   const scope = (author(a) ? 'writer/' + a.key : 'staff/' + a.name) + '/' + b.id
-  const digest = sha(canonical(b))
   const staff = !author(a) ? a : undefined
   const admin = staff?.role === 'admin'
   const global = ['staff', 'retry', 'termApproval', 'termRevert', 'invite'].includes(action)
-  if (global) ensure(staff)
+  if (global) ensure(action === 'staff' ? admin : staff)
   else if (found) {
     ensure(
       author(a)
@@ -244,6 +246,11 @@ function execute(db: Store, a: Actor, b: Action): unknown {
     scope,
     b.op,
   )
+  const requestHash = sha(canonical(b))
+  const digest =
+    (action === 'staff' && data.password !== undefined) || previous?.digest.startsWith('hmac:')
+      ? db.protectOperation(requestHash)
+      : requestHash
   if (previous) {
     ensure(previous.digest === digest, '重複操作的內容已變更', 409)
     return { ok: true, duplicate: true, id: b.id }
@@ -305,12 +312,15 @@ function execute(db: Store, a: Actor, b: Action): unknown {
           for (const r of db.papers().filter((r) => r.reviewers.includes(name))) {
             r.reviewers = r.reviewers.filter((n) => n !== name)
             r.votes = r.votes.filter((n) => n !== name)
+            r.version++
+            r.updated = db.clock()
             if (['Scheduled', 'Accepted'].includes(r.status)) {
               r.status = 'InReview'
               delete r.consent
               r.scheduled = 0
+              db.record(staff!.name, r.id, 'reviewerRevoked', r.status)
+              notify(db, r, '審稿權限異動，已取消核准與出刊安排，請重新審查')
             }
-            r.version++
             db.save(r)
           }
         db.record(staff!.name, name, 'account', active ? role : 'disabled')
@@ -435,6 +445,7 @@ function execute(db: Store, a: Actor, b: Action): unknown {
         id: randomID(),
         seq: r.revision.seq,
         anchor: v.anchor,
+        currentAnchor: v.anchor,
         required: v.required,
         internal: v.internal,
         state: 'open',
@@ -455,7 +466,7 @@ function execute(db: Store, a: Actor, b: Action): unknown {
       internal = t.internal
       if (action === 'reply') {
         ensure(t.state !== 'resolved', '討論已結束', 409)
-        const body = text().parse(data.body)
+        const { body } = replySchema.parse(data)
         t.messages.push({ who: actorName(a), body, at: now })
         t.state = author(a) ? 'answered' : 'open'
         msg = internal ? '內部回覆' : author(a) ? '作者已回覆' : '審稿人已回覆'
@@ -498,8 +509,7 @@ function execute(db: Store, a: Actor, b: Action): unknown {
         r.releases.at(-1)?.root ?? null,
         r.releases.length + 1,
       )
-      const body = renderedText(render(r.revision).html)
-      for (const t of r.threads) if (t.anchor) t.needsAnchor = !locate(body, t.anchor)
+      relocateThreads(r)
       r.status = 'Revised'
       delete r.consent
       r.votes = []
@@ -691,6 +701,7 @@ function execute(db: Store, a: Actor, b: Action): unknown {
           kind,
           root: r.revision.root,
           state: 'pending',
+          version: 1,
           content: storyboard(r.revision, kind),
         })
       else {
@@ -703,10 +714,13 @@ function execute(db: Store, a: Actor, b: Action): unknown {
           return adaptation(r.revision, r.article, kind, t.content)
         }
         ensure(t?.state === 'pending')
+        const version = t.version ?? 1
+        ensure(data.jobVersion === version, '草案已變更，請更新並重新核對', 409)
         if (action === 'selectMedia') {
           const [title, ...lines] = t.content.split('\n')
           const indices = z.array(z.int().nonnegative().lt(lines.length)).min(1).max(3).parse(data.indices)
           t.content = [title, ...new Set(indices.map((i) => lines[i]))].join('\n')
+          t.version = version + 1
         } else {
           ensure(data.rights === true)
           t.state = 'approved'

@@ -231,6 +231,30 @@ export function Dictionary({ run }: { run: Run }) {
     </details>
   )
 }
+// Anchors count Unicode code points, DOM ranges count UTF-16 code units.
+function highlightQuote(root: Element | null, a: Anchor) {
+  if (!root) return
+  const chars = Array.from(root.textContent ?? '')
+  if (chars.slice(a.start, a.end).join('') !== a.exact) return
+  const start = chars.slice(0, a.start).join('').length
+  const end = start + a.exact.length
+  const nodes = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  const range = document.createRange()
+  let offset = 0
+  for (let node = nodes.nextNode(); node; node = nodes.nextNode()) {
+    const next = offset + (node.textContent?.length ?? 0)
+    if (offset <= start && start < next) range.setStart(node, start - offset)
+    if (end <= next) {
+      range.setEnd(node, end - offset)
+      const selection = window.getSelection()
+      selection?.removeAllRanges()
+      selection?.addRange(range)
+      range.startContainer.parentElement?.scrollIntoView({ block: 'center' })
+      return
+    }
+    offset = next
+  }
+}
 export function Reading({
   r,
   staff,
@@ -254,7 +278,9 @@ export function Reading({
   const versions = [...r.history, r.revision]
   const rev = versions.find((x) => x.seq === seq) ?? r.revision
   const prior = versions[versions.indexOf(rev) - 1]
-  const reviewing = ['InReview', 'ChangesRequested', 'Revised'].includes(r.status)
+  const preview = useRef<HTMLDivElement>(null)
+  const current = rev.seq === r.revision.seq
+  const reviewing = current && ['InReview', 'ChangesRequested', 'Revised'].includes(r.status)
   const d = r.revision
   const display = (v: Draft) =>
     v.title +
@@ -301,7 +327,7 @@ export function Reading({
             ))}
           </div>
         </div>
-        <div className="readbody">
+        <div className="readbody" ref={preview}>
           <h1>{rev.title}</h1>
           <p className="meta">
             {rev.byline}　·　{rev.language}　·　{rev.tags.join(' / ')}
@@ -348,13 +374,28 @@ export function Reading({
         </div>
       </section>
       <aside className="rail">
-        {extra}
+        {current ? (
+          extra
+        ) : (
+          <section className="card">
+            <p>正在檢視第 {rev.seq} 版，請回到最新版再操作。</p>
+            <button
+              onClick={() => {
+                setSeq(d.seq)
+                setMode('閱讀')
+                setAnchor(null)
+              }}
+            >
+              回到最新版
+            </button>
+          </section>
+        )}
         <section className="card">
           <h2>
             <MessageSquare /> 修訂討論{' '}
             <small>{r.threads.filter((t) => t.state !== 'resolved').length} 未結案</small>
           </h2>
-          {staff && reviewing && rev.seq === d.seq && (
+          {staff && reviewing && (
             <form
               onSubmit={(e) => {
                 e.preventDefault()
@@ -411,6 +452,7 @@ export function Reading({
           </div>
           {!r.threads.length && <p className="meta">尚無討論</p>}
           {r.threads.map((t) => {
+            const position = t.seq === rev.seq ? t.anchor : current ? t.currentAnchor : null
             const status = { open: '待答', answered: '待確認', resolved: '已結案' }[t.state]
             if (filter === '需定位' ? !t.needsAnchor : filter !== '全部' && status !== filter) return null
             return (
@@ -420,6 +462,13 @@ export function Reading({
                   {t.needsAnchor ? '· 需重新定位' : ''}
                 </small>
                 {t.anchor && <blockquote>{t.anchor.exact}</blockquote>}
+                {position && mode === '閱讀' && (
+                  <button
+                    onClick={() => highlightQuote(preview.current?.querySelector('.prose') ?? null, position)}
+                  >
+                    定位引文
+                  </button>
+                )}
                 {t.messages.map((m, i) => (
                   <p key={i}>
                     <b>{m.who === 'author' ? '作者' : m.who === 'review' ? '審稿' : m.who}</b>　{m.body}
