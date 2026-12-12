@@ -11,7 +11,8 @@ import { finishCredit, prepareCredit } from '../../packages/quota.ts'
 import { snapshot, snapshotIssuer } from '../../packages/recovery.ts'
 import { authorization, blank, canonical, policy, randomID, type Action } from '../../packages/shared.ts'
 import { secret, Store } from '../../packages/store.ts'
-import { scratch } from './fixture.ts'
+import { pin, scratch } from './fixture.ts'
+import { labEdition } from './edition.ts'
 
 export function author() {
   return { id: randomID(), ...keypair() }
@@ -34,6 +35,7 @@ export async function capture(out: string) {
     db.set('isolated-role', 'editorial')
     const key = publicIssuer(issuer)
     const issuerId = sha(canonical(key))
+    const edition = labEdition(pin, key)
     db.set('issuer', JSON.stringify(key))
     const password = secret()
     db.manage('editor', 'editor', password)
@@ -91,6 +93,7 @@ export async function capture(out: string) {
     const editorialDigest = await snapshot(db, join(out, 'editorial.tem'), editorialPass)
     return {
       issuerId,
+      edition,
       signerDigest,
       editorialDigest,
       signerPass,

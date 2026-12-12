@@ -1,29 +1,10 @@
-import { readFileSync } from 'node:fs'
-import { extname, join } from 'node:path'
+import { extname } from 'node:path'
 import { createServer, type IncomingMessage } from 'node:http'
 import { request } from 'node:https'
-import { list } from '../../packages/archive.ts'
-import { sha } from '../../packages/proofs.ts'
+import type { verifyAuthorRelease } from '../../packages/author-release.ts'
 
 type Endpoint = { port: number; cert: string }
-type Trust = { issuer: Endpoint; editorial: Endpoint; publicKey: JsonWebKey }
-
-export function verifiedClient(dir: string, pin: string) {
-  // Compare the complete tree against the digest supplied by the independent
-  // build, then serve exactly those bytes, never re-opening paths on demand.
-  const files = new Map<string, Buffer>()
-  for (const name of list(dir)) {
-    if (!/^[a-zA-Z0-9./_-]+$/.test(name)) throw Error('作者端路徑不符')
-    files.set(name, readFileSync(join(dir, name)))
-  }
-  const manifest = [...files]
-    .filter(([name]) => name !== 'checksums.txt')
-    .map(([name, bytes]) => sha(bytes) + '  ' + name + '\n')
-    .join('')
-  if (sha(manifest) !== pin || files.get('checksums.txt')?.toString() !== manifest)
-    throw Error('作者端與指定版本不符')
-  return files
-}
+type Trust = { issuer: Endpoint; editorial: Endpoint }
 
 const mime: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -82,7 +63,8 @@ export function exchange(target: Endpoint, path: string, body?: Buffer, timeout 
   })
 }
 
-export function launcher(files: Map<string, Buffer>, trust: Trust) {
+export function launcher({ files, publicKey }: ReturnType<typeof verifyAuthorRelease>, trust: Trust) {
+  const issuer = JSON.stringify(publicKey)
   const server = createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store')
     res.setHeader('X-Content-Type-Options', 'nosniff')
@@ -119,7 +101,7 @@ export function launcher(files: Map<string, Buffer>, trust: Trust) {
       // Pin the shared blind-signing key out of band. The issuer cannot choose
       // a per-request key by varying the response to a browser lookup.
       if (get && path === '/api/issuer') {
-        res.end(JSON.stringify(trust.publicKey))
+        res.end(issuer)
         return
       }
       const issue = post && path === '/api/issue'
