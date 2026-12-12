@@ -53,7 +53,7 @@
 | InReview | 編輯退稿 | Rejected | 提供對外原因，私有紀錄按 D06 到期 |
 | Accepted | 編輯排程或立即出刊 | Scheduled | 定稿、署名、授權及公開素材均通過。立即出刊使用當下時間 |
 | Accepted、Scheduled | 編輯撤回核准 | InReview | 取消待執行工作，通知作者 |
-| Scheduled | 到期工作取得發行權 | Publishing | 鎖定逐稿異動與撤回，納入待發事件 |
+| Scheduled | 到期工作取得發行權 | Publishing | 鎖定逐稿異動與撤回，同一筆交易更新稿件時間、記錄系統接手出版及建立待發事件。出版重試不重複接手 |
 | Publishing | 出版作業 | Published | 依 [S10](publication.md#s10-出版封裝) 記錄首次公開與各目的地同步進度 |
 | 尚未公開且未結案 | 作者撤回 | Withdrawn | 與出刊互斥，取消私有待辦。已開始公開者改走更正或撤稿 |
 | Published | 編輯開啟更正或撤稿 | 新審查輪次或 Retracted | 依 [S12](publication.md#s12-更正與撤稿)，保留原出版紀錄 |

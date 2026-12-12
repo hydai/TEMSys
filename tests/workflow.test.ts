@@ -45,7 +45,7 @@ import {
   git,
 } from '../packages/publisher.ts'
 import { recover, snapshot, resume, purge } from '../packages/recovery.ts'
-import { inspect, list, trustMessage, authorHash } from '../packages/archive.ts'
+import { inspect, list, trustMessage, authorHash, readerDigest } from '../packages/archive.ts'
 import { simulate, royaltyTitle, replay, type Event } from '../packages/royalty.ts'
 
 delete process.env.TEM_MIRROR
@@ -846,6 +846,86 @@ test('manual publication and mirror commands honor the worker lease', async (t) 
   }
   work(db)
   assert.equal(row().status, 'Published')
+})
+
+test('reader builds and both downloads exclude ignored files from the shared checkout', async (t) => {
+  const { db, dir } = await fixture(t)
+  const tip = buildSite(db)
+  const file = 'reader/private-backup.txt'
+  writeFileSync(join(here(db), '.git/info/exclude'), file + '\n')
+  writeFileSync(join(here(db), file), 'PRIVATE_CANARY')
+  assert.equal(git(here(db), 'status', '--porcelain'), '')
+  // The old cache could contain a matching checksum for contaminated output.
+  const site = join(dir, 'site')
+  writeFileSync(join(site, file), 'PRIVATE_CANARY')
+  const origin = process.env.TEM_READER_ORIGIN ?? 'http://127.0.0.1:' + (Number(process.env.PORT ?? 4173) + 2)
+  db.run("DELETE FROM settings WHERE k LIKE 'reader/%'")
+  db.set(
+    'reader/' + sha(canonical({ hash: tip, origin })),
+    readlinkSync(site).slice(6) + '/' + readerDigest(join(dir, readlinkSync(site))),
+  )
+  assert.equal(buildSite(db), tip)
+  assert.ok(!existsSync(join(site, file)))
+  assert.equal(unquarantine(db), tip)
+  assert.ok(existsSync(join(here(db), file)))
+  assert.ok(!existsSync(join(site, file)))
+  for (const archive of ['source.zip', 'offline.zip'])
+    assert.ok(!(file in unzipSync(readFileSync(join(site, archive)))))
+  assert.equal(
+    readdirSync(dir).some((name) => name.startsWith('publication-')),
+    false,
+  )
+})
+
+test('demo seeds the public glossary and mirror after the web service has initialized the reader', (t) => {
+  mkdirSync('.local', { recursive: true })
+  const dir = mkdtempSync(resolve('.local', 'compose-'))
+  const db = new Store(dir)
+  t.after(() => {
+    db.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const before = buildSite(db)
+  const demo = () =>
+    execFileSync(process.execPath, ['tools/manage.ts', 'demo'], {
+      env: { ...process.env, TEM_DATA: dir },
+      stdio: 'pipe',
+    })
+  demo()
+  demo()
+  work(db)
+  const terms = JSON.parse(readFileSync(join(dir, 'site/glossary.json'), 'utf8'))
+  assert.equal(terms.length, 1)
+  assert.equal(terms[0].to, '智慧合約')
+  assert.equal(terms[0].version, db.terms()[0].version)
+  const tip = git(here(db), 'rev-parse', 'HEAD')
+  assert.notEqual(tip, before)
+  assert.equal(readFileSync(join(dir, 'mirror/LATEST'), 'utf8'), tip)
+})
+
+test('claiming a scheduled paper records one Publishing transition even if publication fails', async (t) => {
+  const { db, ready, row, tick, id } = await fixture(t)
+  ready()
+  const scheduled = row()
+  tick(hour)
+  const at = db.clock()
+  mkdirSync(here(db))
+  writeFileSync(join(here(db), 'private.txt'), 'PRIVATE_CANARY')
+  work(db)
+  assert.equal(row().status, 'Publishing')
+  assert.equal(row().version, scheduled.version + 1)
+  assert.equal(row().updated, at)
+  tick(hour)
+  work(db)
+  const events = db.all<{ actor: string; at: number; action: string }>(
+    "SELECT * FROM audit WHERE id=? AND state='Publishing'",
+    id,
+  )
+  assert.equal(events.length, 1)
+  assert.equal(events[0].at, at)
+  assert.equal(events[0].actor, 'system')
+  assert.equal(events[0].action, 'publishing')
+  assert.equal(db.all("SELECT * FROM outbox WHERE id=? AND dest='publish'", id).length, 1)
 })
 
 test('site promotion refuses an intervening Git commit', async (t) => {

@@ -41,6 +41,8 @@ if (op === 'restore') {
                 exceptions: [],
               }),
             )
+            // Compose may already have signed and served an empty glossary.
+            db.enqueue('dictionary/demo', '', 'site', '更新詞典')
           })
         if (!existsSync(here(db))) buildSite(db)
         console.log('本機測試額度（一次性） ' + db.invite())

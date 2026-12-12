@@ -252,6 +252,11 @@ export function verifyRestoredLibrary(db: Store) {
   }
   verifyLibrary(db)
 }
+function checkout(db: Store, dir: string, tip: string) {
+  git(dir, 'clone', '--local', '--quiet', '--no-tags', '--branch', 'main', here(db), '.')
+  ensure(git(dir, 'rev-parse', 'HEAD') === tip, '準備期間出版庫已更新')
+  checkTree(dir)
+}
 function commit(
   db: Store,
   { catalog, tip }: ReturnType<typeof baseline>,
@@ -263,11 +268,8 @@ function commit(
   // checkout. A failed attempt can be discarded without touching other jobs.
   const stage = mkdtempSync(join(db.dir, 'publication-'))
   try {
-    if (tip) {
-      git(stage, 'clone', '--local', '--quiet', '--no-tags', '--branch', 'main', dir, '.')
-      ensure(git(stage, 'rev-parse', 'HEAD') === tip, '準備期間出版庫已更新')
-      checkTree(stage)
-    } else git(stage, 'init', '-q', '-b', 'main')
+    if (tip) checkout(db, stage, tip)
+    else git(stage, 'init', '-q', '-b', 'main')
     prepare?.(stage)
     const hash = stageCatalog(db, stage, catalog, action)
     if (git(dir, 'status', '--porcelain')) {
@@ -485,14 +487,44 @@ function validOutput(db: Store, generation: string | undefined, digest: string |
     return false
   }
 }
+function buildSnapshot(db: Store, hash: string, tmp: string, origin: string) {
+  // The shared checkout can include ignored files, even with clean Git status.
+  // Give the builder access only to a fresh checkout of the approved commit.
+  const input = mkdtempSync(resolve(db.dir, 'publication-'))
+  try {
+    checkout(db, input, hash)
+    ensure(
+      readerDigest(join(input, 'reader')) === readFileSync('dist/reader.sha256', 'utf8'),
+      '建站閱讀器檔案不符',
+    )
+    const builder = join(input, 'reader/rebuild.mjs')
+    execFileSync(
+      process.execPath,
+      [
+        '--permission',
+        '--allow-fs-read=' + input,
+        '--allow-fs-read=' + tmp + '*',
+        '--allow-fs-write=' + tmp + '*',
+        builder,
+        db.get('public')!,
+        tmp,
+        origin,
+      ],
+      { cwd: input, timeout: 120000, env: { PATH: process.env.PATH } },
+    )
+    return readerDigest(tmp)
+  } finally {
+    rmSync(input, { recursive: true, force: true })
+  }
+}
 function buildSiteLocked(db: Store, reopen = false) {
-  const dir = here(db)
   const base = baseline(db)
   const hash = commit(db, base, 'update catalog')
   const { catalog } = base
   const origin = readerOrigin()
-  const cacheKey = 'reader/' + sha(canonical({ hash, origin }))
-  const sites = join(db.dir, 'sites')
+  // Never reuse a digest recorded by the old working-tree builder.
+  const cacheKey = 'reader/' + sha(canonical({ hash, origin, snapshot: 1 }))
+  const sites = resolve(db.dir, 'sites')
   mkdirSync(sites, { recursive: true })
   ensure(lstatSync(sites).isDirectory(), '站台目錄無效')
   const active = join(db.dir, 'site')
@@ -505,26 +537,7 @@ function buildSiteLocked(db: Store, reopen = false) {
   const retain = previous === folder ? (db.get('previous-site') ?? '') : (previous ?? '')
   let promoted = false
   try {
-    let checksum = digest
-    if (rebuild) {
-      const builder = resolve('dist/reader/rebuild.mjs')
-      execFileSync(
-        process.execPath,
-        [
-          '--permission',
-          '--allow-fs-read=' + builder,
-          '--allow-fs-read=' + dir,
-          '--allow-fs-read=' + tmp + '*',
-          '--allow-fs-write=' + tmp + '*',
-          builder,
-          db.get('public')!,
-          tmp,
-          origin,
-        ],
-        { cwd: dir, timeout: 120000, env: { PATH: process.env.PATH } },
-      )
-      checksum = readerDigest(tmp)
-    }
+    const checksum = rebuild ? buildSnapshot(db, hash, tmp, origin) : digest
     db.tx(() => {
       ensure(mainTip(db) === hash, '建置期間出版庫已更新')
       reconcile(db, catalog)
@@ -572,7 +585,9 @@ export function due(db: Store) {
       if (r.status === 'Scheduled' && r.scheduled <= now && !r.locked) {
         r.status = 'Publishing'
         r.version++
+        r.updated = now
         db.save(r)
+        db.record('system', r.id, 'publishing', r.status)
         db.enqueue(publicationKey(r), r.id, 'publish', '出版')
       }
       if (needsFollowUp(r, now)) {
