@@ -238,8 +238,9 @@ async function cancelDeviceSearch(page: Page) {
   await visible(page, '正在核對本機模型…')
   await query.fill('Merkle')
   assert.equal(await answers.innerText(), saved)
+  // The session must already be gone while the model is still blocked.
+  assert.equal(await page.locator('body').getAttribute('data-model'), 'finished')
   await page.evaluate(() => document.dispatchEvent(new Event('finish-model')))
-  await page.locator('body[data-model="finished"]').waitFor()
   assert.equal(await answers.innerText(), saved)
   assert.equal(await button(page, '清除問答').isVisible(), !!saved)
 }

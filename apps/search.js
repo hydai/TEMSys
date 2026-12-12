@@ -12,6 +12,7 @@ let data,
   prior = '',
   generation = 0
 function reset() {
+  pending?.controller.abort()
   pending = undefined
   prior = ''
   answers.replaceChildren()
@@ -110,13 +111,15 @@ async function search(ask, version) {
   const note = document.createElement('small')
   answers.append(note)
   if (useAI.checked && all.length) {
-    pending = { question, note }
+    const controller = new AbortController()
+    pending = { question, note, controller }
     note.textContent = '正在核對本機模型…'
     const options = (matches.length ? matches : all).slice(0, 12)
     const chosen = await selectSources(
       prior + '\n' + q,
       options.map((c) => c.text),
       4,
+      controller.signal,
     ).catch(() => null)
     if (version !== generation) return
     const fresh = await current()
@@ -157,8 +160,9 @@ function requestSearch(ask, delay = 0) {
   // Invalidate in-flight reads immediately, including while typing is debounced.
   const version = ++generation
   clearTimeout(timer)
-  // A model may never settle. Remove just its unfinished turn immediately.
+  // Stop the previous selection before the next debounced search starts.
   if (pending) {
+    pending.controller.abort()
     pending.question.remove()
     pending.note.remove()
     pending = undefined

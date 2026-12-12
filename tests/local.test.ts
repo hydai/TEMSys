@@ -93,13 +93,73 @@ test('management CLI can restore the synthetic installation, hold releases and r
   assert.ok(rules.some((rule) => rule.includes('錯字')))
 })
 
-test('device selector skips downloads and accepts only valid indices into approved text', async (t) => {
+function deviceModel(t: test.TestContext) {
   const source = globalThis as typeof globalThis & { LanguageModel?: unknown }
   const previous = Object.getOwnPropertyDescriptor(source, 'LanguageModel')
   t.after(() => {
     if (previous) Object.defineProperty(source, 'LanguageModel', previous)
     else delete source.LanguageModel
   })
+  return source
+}
+
+test('device selector releases superseded sessions even when the prompt never settles', async (t) => {
+  const source = deviceModel(t)
+  let created = 0,
+    prompted = 0,
+    destroyed = 0
+  let start!: () => void
+  const gate = new Promise<void>((resolve) => {
+    start = resolve
+  })
+  source.LanguageModel = {
+    availability: async () => 'available',
+    create: async () => {
+      created++
+      await gate
+      return {
+        prompt: () => {
+          prompted++
+          return new Promise<string>(() => {})
+        },
+        destroy: () => {
+          destroyed++
+        },
+      }
+    },
+  }
+  const select = (c: AbortController) => selectSources('question', ['source'], 1, c.signal)
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve))
+  const late = new AbortController()
+  const delayed = select(late)
+  await flush()
+  assert.equal(created, 1)
+  late.abort()
+  start()
+  await flush()
+  assert.equal(destroyed, 1)
+  assert.equal(prompted, 0)
+  assert.equal(await delayed, null)
+  for (let i = 1; i <= 3; i++) {
+    const controller = new AbortController()
+    const request = select(controller)
+    await flush()
+    assert.equal(prompted, i)
+    controller.abort()
+    await flush()
+    assert.equal(destroyed, created)
+    assert.equal(await request, null)
+  }
+  const skipped = new AbortController()
+  const result = select(skipped)
+  skipped.abort()
+  await flush()
+  assert.equal(created, 4)
+  assert.equal(await result, null)
+})
+
+test('device selector skips downloads and accepts only valid indices into approved text', async (t) => {
+  const source = deviceModel(t)
   let output = '[1,1,0]',
     availability = 'downloadable',
     created = 0,
