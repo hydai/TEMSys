@@ -7,6 +7,7 @@ import {
   readdirSync,
   lstatSync,
   readFileSync,
+  readlinkSync,
   writeFileSync,
   renameSync,
   rmSync,
@@ -199,9 +200,7 @@ function mainTip(db: Store) {
   ensure(git(dir, 'symbolic-ref', 'HEAD') === 'refs/heads/main', '出版庫分支不符')
   return git(dir, 'rev-parse', 'HEAD')
 }
-// Derive the next index from the signed Git tip, never from a half-written working file.
-function baseline(db: Store, purpose: Purpose = 'update'): Catalog {
-  const dir = setup(db)
+function checkTree(dir: string) {
   ensure(lstatSync(dir).isDirectory() && lstatSync(join(dir, '.git')).isDirectory())
   const allowed = new Set([
     '.git',
@@ -219,14 +218,20 @@ function baseline(db: Store, purpose: Purpose = 'update'): Catalog {
     if (name === 'articles' || name === 'reader') list(path)
     else if (name !== '.git') ensure(lstatSync(path).isFile())
   }
+}
+// Pin the exact commit whose signed catalog passed reconciliation.
+function baseline(db: Store, purpose: Purpose = 'update') {
+  const dir = setup(db)
+  checkTree(dir)
   if (!git(dir, 'branch', '--list', 'main')) {
     ensure(git(dir, 'symbolic-ref', 'HEAD') === 'refs/heads/main', '出版庫分支不符')
     ensure(!db.papers().some((r) => r.releases.length), '找不到已發行的 Git 歷史，請先復原')
-    return []
+    return { catalog: [] as Catalog, tip: null }
   }
-  const catalog = signedCatalog(db, mainTip(db))
+  const tip = mainTip(db)
+  const catalog = signedCatalog(db, tip)
   reconcile(db, catalog, purpose)
-  return catalog
+  return { catalog, tip }
 }
 export function verifyLibrary(db: Store) {
   const result = inspect(here(db), new Set([db.get('public')!]))
@@ -242,8 +247,40 @@ export function verifyRestoredLibrary(db: Store) {
   }
   verifyLibrary(db)
 }
-function commit(db: Store, catalog: Catalog, action: string) {
+function commit(
+  db: Store,
+  { catalog, tip }: ReturnType<typeof baseline>,
+  action: string,
+  prepare?: (dir: string) => void,
+) {
   const dir = here(db)
+  // Never stage partial editions, retractions or catalog files in the shared
+  // checkout. A failed attempt can be discarded without touching other jobs.
+  const stage = mkdtempSync(join(db.dir, 'publication-'))
+  try {
+    if (tip) {
+      git(stage, 'clone', '--local', '--quiet', '--no-tags', '--branch', 'main', dir, '.')
+      ensure(git(stage, 'rev-parse', 'HEAD') === tip, '準備期間出版庫已更新')
+      checkTree(stage)
+    } else git(stage, 'init', '-q', '-b', 'main')
+    prepare?.(stage)
+    const hash = stageCatalog(db, stage, catalog, action)
+    if (git(dir, 'status', '--porcelain')) {
+      if (tip) inspect(dir, new Set([db.get('public')!]))
+      throw new Problem(409, '出版庫有待處理變更')
+    }
+    ensure(tip ? mainTip(db) === tip : !git(dir, 'branch', '--list', 'main'), '準備期間出版庫已更新')
+    if (hash !== tip) {
+      git(dir, 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head', stage, hash)
+      git(dir, 'merge', '--quiet', '--ff-only', hash)
+      ensure(mainTip(db) === hash, '出版庫提交不符')
+    }
+    return hash
+  } finally {
+    rmSync(stage, { recursive: true, force: true })
+  }
+}
+function stageCatalog(db: Store, dir: string, catalog: Catalog, action: string) {
   const glossary = db.terms().map(({ from, to, context, language, version, exceptions, aliases }) => ({
     from,
     to,
@@ -284,7 +321,8 @@ export function publish(db: Store, r: Row) {
 }
 function publishLocked(db: Store, r: Row) {
   const dir = here(db),
-    catalog = baseline(db)
+    base = baseline(db),
+    { catalog } = base
   const current = db.getPaper(r.id)?.row
   ensure(current?.status === 'Publishing' && current.version === r.version && current.article === r.article)
   r = current
@@ -321,15 +359,7 @@ function publishLocked(db: Store, r: Row) {
     return { hash, at: entry.at }
   }
   ensure((item.entries.at(-1)?.root ?? null) === rev.previous, '前一版不符', 409)
-  const folder = join(dir, 'articles', r.article, 'v' + rev.number)
-  mkdirSync(join(folder, 'assets'), { recursive: true })
-  for (const [name, bytes] of Object.entries(files)) write(folder, name, bytes)
-  const pub = signed(releaseMessage(r.article, rev, 'publisher'), db.get('sign')!)
-  write(
-    folder,
-    'signatures.json',
-    canonical({ publisher: pub, ...(r.consent.signature ? { author: r.consent.signature } : {}) }),
-  )
+  const author = r.consent.signature
   item.entries.push({
     root,
     authorHash: authorHash(r.consent.signature),
@@ -337,27 +367,34 @@ function publishLocked(db: Store, r: Row) {
     summary: r.correction,
     at: db.clock(),
   })
-  const hash = commit(db, catalog, 'publish ' + r.article + ' v' + rev.number)
+  const hash = commit(db, base, 'publish ' + r.article + ' v' + rev.number, (stage) => {
+    const folder = join(stage, 'articles', r.article, 'v' + rev.number)
+    mkdirSync(join(folder, 'assets'), { recursive: true })
+    for (const [name, bytes] of Object.entries(files)) write(folder, name, bytes)
+    const publisher = signed(releaseMessage(r.article, rev, 'publisher'), db.get('sign')!)
+    write(folder, 'signatures.json', canonical({ publisher, ...(author ? { author } : {}) }))
+  })
   return { hash, at: item.entries.at(-1)!.at }
 }
 function retract(db: Store, r: Row) {
-  const catalog = baseline(db, 'retract'),
-    item = catalog.find((i) => i.article === r.article)
+  const base = baseline(db, 'retract'),
+    item = base.catalog.find((i) => i.article === r.article)
   ensure(item && r.status === 'Retracted')
   item.removed = item.removed || r.retractedAt || db.clock()
   item.reason = r.reason
-  rmSync(join(here(db), 'articles', item.article), { recursive: true, force: true })
-  return commit(db, catalog, 'retract ' + item.article)
+  return commit(db, base, 'retract ' + item.article, (stage) => {
+    rmSync(join(stage, 'articles', item.article), { recursive: true, force: true })
+  })
 }
 export function mirror(db: Store) {
   return exclusive(db, () => mirrorLocked(db))
 }
 function mirrorLocked(db: Store) {
   const dir = here(db)
-  const catalog = baseline(db, 'check')
+  const { catalog, tip: name } = baseline(db, 'check')
+  ensure(name, '找不到出版庫版本')
   const dest = resolve(process.env.TEM_MIRROR ?? join(db.dir, 'mirror'))
   mkdirSync(dest, { recursive: true })
-  const name = mainTip(db)
   // Recreate even an existing bundle in staging. The filename and Git's
   // prerequisite check alone do not authenticate its refs or packed objects.
   const staged = join(dest, '.' + randomID() + '.bundle')
@@ -371,6 +408,10 @@ function mirrorLocked(db: Store) {
     git(tmp, 'fsck', '--full', '--strict', '--no-dangling')
     ensure(git(tmp, 'rev-parse', 'HEAD') === name && git(tmp, 'rev-parse', 'main') === name, '鏡像內容不符')
     const packed = inspect(tmp, new Set([db.get('public')!]))
+    ensure(
+      readerDigest(join(tmp, 'reader')) === readFileSync('dist/reader.sha256', 'utf8'),
+      '鏡像閱讀器檔案不符',
+    )
     ensure(canonical(packed.catalog) === canonical(catalog), '鏡像目錄不符')
     db.tx(() => {
       ensure(mainTip(db) === name, '鏡像版本已變更')
@@ -411,47 +452,76 @@ function validOutput(db: Store, generation: string | undefined, digest: string |
 }
 function buildSiteLocked(db: Store, reopen = false) {
   const dir = here(db)
-  const catalog = baseline(db)
-  const hash = commit(db, catalog, 'update catalog')
+  const base = baseline(db)
+  const hash = commit(db, base, 'update catalog')
+  const { catalog } = base
   const origin = readerOrigin()
   const cacheKey = 'reader/' + sha(canonical({ hash, origin }))
+  const sites = join(db.dir, 'sites')
+  mkdirSync(sites, { recursive: true })
+  ensure(lstatSync(sites).isDirectory(), '站台目錄無效')
+  const active = join(db.dir, 'site')
+  const previous = existsSync(active) ? /^sites\/([a-f0-9]{32})$/.exec(readlinkSync(active))?.[1] : undefined
   const [generation, digest] = db.get(cacheKey)?.split('/') ?? []
-  let folder = generation,
-    checksum = digest
-  if (reopen || !validOutput(db, generation, digest)) {
-    folder = randomID()
-    const tmp = resolve(db.dir, 'sites', folder)
-    const builder = resolve('dist/reader/rebuild.mjs')
-    execFileSync(
-      process.execPath,
-      [
-        '--permission',
-        '--allow-fs-read=' + builder,
-        '--allow-fs-read=' + dir,
-        '--allow-fs-read=' + tmp + '*',
-        '--allow-fs-write=' + tmp + '*',
-        builder,
-        db.get('public')!,
-        tmp,
-        origin,
-      ],
-      { cwd: dir, timeout: 120000, env: { PATH: process.env.PATH } },
-    )
-    checksum = readerDigest(tmp)
-  }
-  db.tx(() => {
-    ensure(mainTip(db) === hash, '建置期間出版庫已更新')
-    reconcile(db, catalog)
-    if (reopen) {
-      ensure(!db.one("SELECT 1 FROM settings WHERE k LIKE 'pending-retraction/%'"), '撤稿尚未同步')
-      db.set('quarantine', 'checked')
+  const rebuild = reopen || !validOutput(db, generation, digest)
+  const folder = rebuild ? randomID() : generation
+  const tmp = join(sites, folder)
+  const link = join(db.dir, '.next')
+  const retain = previous === folder ? (db.get('previous-site') ?? '') : (previous ?? '')
+  let promoted = false
+  try {
+    let checksum = digest
+    if (rebuild) {
+      const builder = resolve('dist/reader/rebuild.mjs')
+      execFileSync(
+        process.execPath,
+        [
+          '--permission',
+          '--allow-fs-read=' + builder,
+          '--allow-fs-read=' + dir,
+          '--allow-fs-read=' + tmp + '*',
+          '--allow-fs-write=' + tmp + '*',
+          builder,
+          db.get('public')!,
+          tmp,
+          origin,
+        ],
+        { cwd: dir, timeout: 120000, env: { PATH: process.env.PATH } },
+      )
+      checksum = readerDigest(tmp)
     }
-    const link = join(db.dir, '.next')
-    db.set(cacheKey, folder + '/' + checksum)
-    rmSync(link, { force: true })
-    symlinkSync(join('sites', folder), link, 'dir')
-    renameSync(link, join(db.dir, 'site'))
-  })
+    db.tx(() => {
+      ensure(mainTip(db) === hash, '建置期間出版庫已更新')
+      reconcile(db, catalog)
+      if (reopen) {
+        ensure(!db.one("SELECT 1 FROM settings WHERE k LIKE 'pending-retraction/%'"), '撤稿尚未同步')
+        db.set('quarantine', 'checked')
+      }
+      db.set(cacheKey, folder + '/' + checksum)
+      db.set('previous-site', retain)
+      db.run("DELETE FROM settings WHERE k LIKE 'reader/%' AND substr(v,1,32) NOT IN (?,?)", folder, retain)
+      rmSync(link, { force: true })
+      symlinkSync(join('sites', folder), link, 'dir')
+      renameSync(link, active)
+      promoted = true
+    })
+  } finally {
+    if (!promoted) {
+      rmSync(link, { force: true })
+      if (rebuild) rmSync(tmp, { recursive: true, force: true })
+    }
+  }
+  // Retain the preceding generation for in-flight reads. Also sweep builds
+  // interrupted by process exit, but never follow links or prune unknown paths.
+  for (const entry of readdirSync(sites, { withFileTypes: true })) {
+    if (
+      entry.isDirectory() &&
+      /^[a-f0-9]{32}$/.test(entry.name) &&
+      entry.name !== folder &&
+      entry.name !== retain
+    )
+      rmSync(join(sites, entry.name), { recursive: true, force: true })
+  }
   return hash
 }
 

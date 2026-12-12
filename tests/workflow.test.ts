@@ -5,6 +5,7 @@ import {
   copyFileSync,
   renameSync,
   readlinkSync,
+  readdirSync,
   mkdirSync,
   rmSync,
   readFileSync,
@@ -828,6 +829,7 @@ test('site promotion refuses an intervening Git commit', async (t) => {
     return tx(fn)
   }
   assert.throws(() => buildSite(db), /建置期間/)
+  assert.deepEqual(readdirSync(join(dir, 'sites')), [site.split('/')[1]])
   assert.equal(readlinkSync(join(dir, 'site')), site)
 })
 
@@ -948,6 +950,17 @@ test('managed RSS and sitemap follow the configured origin even at the same Git 
   process.env.TEM_READER_ORIGIN = 'https://reader.example.org'
   assert.equal(buildSite(db), row().releases[0].commit)
   check('https://reader.example.org')
+  const sites = join(dir, 'sites')
+  const previous = readlinkSync(join(dir, 'site'))
+  mkdirSync(join(sites, 'unmanaged'))
+  process.env.TEM_READER_ORIGIN = 'https://another.example.org'
+  buildSite(db)
+  const current = readlinkSync(join(dir, 'site'))
+  assert.notEqual(current, previous)
+  buildSite(db)
+  assert.equal(readlinkSync(join(dir, 'site')), current)
+  assert.deepEqual(readdirSync(sites).sort(), [previous.slice(6), current.slice(6), 'unmanaged'].sort())
+  assert.equal(db.all("SELECT k FROM settings WHERE k LIKE 'reader/%'").length, 2)
 })
 
 test('large signed glossary blobs survive subsequent builds', async (t) => {
@@ -1041,5 +1054,54 @@ test('glossary-only releases and reversions update the advertised mirror', async
     git(tmp, 'clone', '--quiet', join(dir, 'mirror', hash + '.bundle'), target)
     const snapshot = inspect(target, new Set([db.get('public')!]))
     assert.equal(snapshot.glossary.length, op === 'termApproval' ? 1 : 0)
+  }
+})
+
+test('a failed publication cannot leave files in the next manuscript or block retries', async (t) => {
+  const { db, ready, row, draft, tick, dir } = await fixture(t)
+  buildSite(db)
+  ready()
+  const second = row()
+  second.id = randomID()
+  second.article = randomID()
+  second.revision = revision({ ...draft, title: '第二篇' }, 1, second.article, db.clock(), null, 1)
+  second.consent!.root = second.revision.root
+  db.run('INSERT INTO papers VALUES(?,?,?)', second.id, keypair().key, JSON.stringify(second))
+  const terms = db.terms.bind(db)
+  db.terms = () => {
+    db.terms = terms
+    throw Error('interrupt after writing the first article')
+  }
+  work(db)
+  const other = () => db.getPaper(second.id)!.row
+  assert.equal(row().status, 'Publishing')
+  assert.equal(other().status, 'Published')
+  assert.equal(git(here(db), 'status', '--porcelain'), '')
+  const trusted = new Set([db.get('public')!])
+  assert.deepEqual(
+    inspect(here(db), trusted).catalog.map((i) => i.article),
+    [second.article],
+  )
+  tick(1100)
+  work(db)
+  assert.equal(row().status, 'Published')
+  assert.equal(row().releases.length, 1)
+  assert.equal(other().releases.length, 1)
+  assert.equal(inspect(here(db), trusted).editions.length, 2)
+  assert.ok(!readdirSync(dir).some((name) => name.startsWith('publication-')))
+})
+
+test('mirror refuses untrusted reader contents even with an intact signed catalog', async (t) => {
+  const { db, dir } = await fixture(t)
+  buildSite(db)
+  const original = mirror(db)
+  for (const file of ['rebuild.mjs', 'extra.txt']) {
+    writeFileSync(join(here(db), 'reader', file), 'unexpected')
+    git(here(db), 'add', '--', 'reader')
+    commitTestCatalog(db)
+    assert.throws(() => mirror(db), /閱讀器/)
+    assert.deepEqual(readdirSync(join(dir, 'mirror')).sort(), [original + '.bundle', 'LATEST'].sort())
+    assert.equal(readFileSync(join(dir, 'mirror', 'LATEST'), 'utf8'), original)
+    buildSite(db)
   }
 })
