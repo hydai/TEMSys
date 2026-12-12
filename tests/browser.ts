@@ -1,6 +1,6 @@
 import { chromium, type Page } from 'playwright'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { join, resolve } from 'node:path'
 import { Store } from '../packages/store.ts'
@@ -10,6 +10,9 @@ import { setTimeout as wait } from 'node:timers/promises'
 delete process.env.TEM_CONTAINER
 delete process.env.TEM_JOB_MODE
 delete process.env.TEM_MIRROR
+delete process.env.TEM_READER_ORIGIN
+const p = 24000 + Math.floor(10000 * Math.random())
+process.env.PORT = String(p)
 mkdirSync('.local', { recursive: true })
 const tmp = mkdtempSync(resolve('.local', 'e2e-'))
 const db = new Store(tmp)
@@ -18,8 +21,10 @@ db.manage('editor', 'editor', password)
 db.manage('referee', 'reviewer', password)
 const invite = db.invite()
 buildSite(db)
+// Simulate an operator restoring stale reader files without rolling back SQLite.
+for (const file of ['index.html', 'search.json', 'source.zip', 'offline.zip'])
+  writeFileSync(join(tmp, 'site', file), 'WITHDRAWN')
 db.close()
-const p = 24000 + Math.floor(10000 * Math.random())
 const root = (n: number) => 'http://' + (n === 1 ? 'localhost' : '127.0.0.1') + ':' + (p + n)
 const browser = await chromium.launch(
   process.env.TEM_CHROME
@@ -90,6 +95,17 @@ try {
       break
     await wait(100)
   }
+  for (const file of ['index.html', 'search.json', 'source.zip', 'offline.zip']) {
+    const response = await fetch(root(2) + '/' + file)
+    assert.ok(response.ok)
+    assert.notEqual(
+      Buffer.from(await response.arrayBuffer())
+        .subarray(0, 9)
+        .toString(),
+      'WITHDRAWN',
+    )
+  }
+  assert.ok((await fetch(root(2) + '/feed.xml').then((r) => r.text())).includes(root(2)))
   const author = await newPage(0)
   await visible(author, '投稿設定')
   await author.screenshot({ path: screens + '/author.png', fullPage: true })

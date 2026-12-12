@@ -59,7 +59,9 @@ docker compose exec web node tools/manage.ts verify
 
 ## 讀者獨立保存
 
-`.local/runtime/library` 是從零開始的公開 Git 庫，`mirror/LATEST` 指向目前的 Git Bundle，`site` 是指向當前靜態輸出的相對連結。`TEM_MIRROR` 可指定另一個專用本機目錄。請勿混用公開庫與平台程式本身的 Git 紀錄。
+`.local/runtime/library` 是從零開始的公開 Git 庫，`mirror/LATEST` 指向目前的 Git Bundle，`site` 是指向當前靜態輸出的相對連結。`TEM_MIRROR` 可指定另一個專用本機目錄。RSS 與 sitemap 的來源預設為 `http://127.0.0.1` 加上 `PORT + 2` 的連接埠。可設定 `TEM_READER_ORIGIN` 指定完整來源（例如 `https://reader.example.org`，不含路徑）。網頁、背景行程及手動建站須使用相同設定。請勿混用公開庫與平台程式本身的 Git 紀錄。
+
+啟動時先核對出刊與撤稿紀錄。只有 Git 版本、網站來源及整份站點摘要都相符時才沿用既有輸出。核對失敗時閱讀與下載回傳 503，每五秒重試，投稿和編輯仍可用。若持續發生，核對 `npm run manage -- verify` 與 `npm run manage -- site` 的結果。解除隔離時從空目錄重建。鏡像同步會在暫存區重新打包，核對分支及 HEAD、從套件還原並驗證 Git 物件與文章後才切換 `LATEST`。
 
 從閱讀站下載 `source.zip` 就能取得稿件、附件、簽章、目錄與打包建置器。`offline.zip` 另含預建頁、搜尋、字型與校驗清單。自行架設時先透過另一個可信管道核對出版公鑰及建置器，簽章本身不保證建置器安全。演練時可以在備份前從原環境另存公鑰。
 

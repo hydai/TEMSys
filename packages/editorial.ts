@@ -200,11 +200,17 @@ function create(db: Store, a: Writer, b: Action) {
   return r
 }
 
-export function notify(db: Store, r: Row, msg: string, internal = false) {
+export function notify(db: Store, r: Row, msg: string, internal = false, action = '') {
   const now = db.clock()
   if (!internal) r.inbox.unshift({ at: now, message: msg })
+  // An accepted operation is executed only once. Private events may share the
+  // public version and message, but each still needs its own delivery.
+  const event = internal ? randomID() : sha(msg)
+  const prefix = ['accept', 'consent', 'schedule', 'publish', 'retract'].includes(action)
+    ? 'decision/' + r.status + '/'
+    : ''
   for (const dest of [r.editor, ...r.reviewers]) {
-    db.enqueue([r.id, r.version, dest, sha(msg)].join('/'), r.id, dest, msg)
+    db.enqueue(prefix + [r.id, r.version, dest, event].join('/'), r.id, dest, msg)
   }
 }
 
@@ -264,6 +270,18 @@ function execute(db: Store, a: Actor, b: Action): unknown {
       ensure(t, '詞條不存在', 404)
       if (action === 'termApproval') {
         ensure(!t.approved, '詞條已處理', 409)
+        const v = termSchema.parse(JSON.parse(t.value))
+        // A rollback tombstone also supersedes pending proposals.
+        ensure(
+          !db.one(
+            "SELECT 1 FROM terms WHERE approved AND version>? AND json_extract(value,'$.from')=? AND json_extract(value,'$.language')=?",
+            version,
+            v.from,
+            v.language,
+          ),
+          conflict,
+          409,
+        )
         db.run('UPDATE terms SET approved=1 WHERE version=?', version)
       } else {
         ensure(t.approved)
@@ -740,7 +758,7 @@ function execute(db: Store, a: Actor, b: Action): unknown {
     r.version++
   }
   db.record(actorName(a), r.id, action, r.status)
-  notify(db, r, msg, internal)
+  notify(db, r, msg, internal, action)
   db.save(r)
   return { ok: true, id: r.id, version: r.version, status: statuses[r.status] }
 }

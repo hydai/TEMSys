@@ -1,5 +1,8 @@
 import {
   mkdirSync,
+  mkdtempSync,
+  openSync,
+  closeSync,
   existsSync,
   readdirSync,
   lstatSync,
@@ -9,7 +12,6 @@ import {
   rmSync,
   cpSync,
   symlinkSync,
-  unlinkSync,
 } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
@@ -32,6 +34,9 @@ import { royaltyTitle } from './royalty.ts'
 
 export const here = (db: Store) => resolve(db.dir, 'library')
 export function git(dir: string, ...args: string[]) {
+  return runGit(dir, args)!.trim()
+}
+function runGit(dir: string, args: string[], output: 'pipe' | number = 'pipe') {
   return execFileSync(
     'git',
     [
@@ -51,10 +56,23 @@ export function git(dir: string, ...args: string[]) {
     ],
     {
       env: { PATH: process.env.PATH, LANG: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', output, 'pipe'],
       encoding: 'utf8',
     },
-  ).trim()
+  )
+}
+// Catalogs and glossaries grow with the library. Pipe the complete Git blob
+// to a private file instead of buffering it in execFileSync's stdout.
+function readBlob(db: Store, ref: string, name: string) {
+  const path = join(db.dir, 'blob-' + randomID())
+  const fd = openSync(path, 'wx', 0o600)
+  try {
+    runGit(here(db), ['cat-file', 'blob', ref + ':' + name], fd)
+    return JSON.parse(readFileSync(path, 'utf8'))
+  } finally {
+    closeSync(fd)
+    rmSync(path, { force: true })
+  }
 }
 function write(dir: string, file: string, data: string | Buffer) {
   const path = join(dir, file),
@@ -102,7 +120,7 @@ function setup(db: Store) {
   return dir
 }
 function signedCatalog(db: Store, ref: string) {
-  const read = (name: string) => JSON.parse(git(here(db), 'show', ref + ':' + name))
+  const read = (name: string) => readBlob(db, ref, name)
   const catalog = catalogSchema.parse(read('catalog.json'))
   const auth = signatureSchema.parse(read('catalog.sig'))
   ensure(
@@ -339,16 +357,31 @@ function mirrorLocked(db: Store) {
   const catalog = baseline(db, 'check')
   const dest = resolve(process.env.TEM_MIRROR ?? join(db.dir, 'mirror'))
   mkdirSync(dest, { recursive: true })
-  const name = git(dir, 'rev-parse', 'HEAD')
-  ensure(git(dir, 'rev-parse', 'main') === name, '鏡像來源分支不符')
-  if (!existsSync(join(dest, name + '.bundle')))
-    git(dir, 'bundle', 'create', join(dest, name + '.bundle'), 'main', 'HEAD')
-  git(dir, 'bundle', 'verify', join(dest, name + '.bundle'))
-  db.tx(() => {
-    ensure(mainTip(db) === name, '鏡像版本已變更')
-    reconcile(db, catalog)
-    write(dest, 'LATEST', name)
-  })
+  const name = mainTip(db)
+  // Recreate even an existing bundle in staging. The filename and Git's
+  // prerequisite check alone do not authenticate its refs or packed objects.
+  const staged = join(dest, '.' + randomID() + '.bundle')
+  const tmp = mkdtempSync(join(db.dir, 'mirror-check-'))
+  try {
+    git(dir, 'bundle', 'create', staged, 'main', 'HEAD')
+    git(dir, 'bundle', 'verify', staged)
+    const refs = git(dir, 'bundle', 'list-heads', staged).split('\n').sort()
+    ensure(canonical(refs) === canonical([name + ' HEAD', name + ' refs/heads/main']), '鏡像版本不符')
+    git(tmp, 'clone', '--no-local', '--quiet', staged, '.')
+    git(tmp, 'fsck', '--full', '--strict', '--no-dangling')
+    ensure(git(tmp, 'rev-parse', 'HEAD') === name && git(tmp, 'rev-parse', 'main') === name, '鏡像內容不符')
+    const packed = inspect(tmp, new Set([db.get('public')!]))
+    ensure(canonical(packed.catalog) === canonical(catalog), '鏡像目錄不符')
+    db.tx(() => {
+      ensure(mainTip(db) === name, '鏡像版本已變更')
+      reconcile(db, packed.catalog)
+      renameSync(staged, join(dest, name + '.bundle'))
+      write(dest, 'LATEST', name)
+    })
+  } finally {
+    rmSync(staged, { force: true })
+    rmSync(tmp, { recursive: true, force: true })
+  }
   return name
 }
 export function buildSite(db: Store) {
@@ -361,13 +394,33 @@ export function unquarantine(db: Store) {
     return buildSiteLocked(db, true)
   })
 }
+function readerOrigin() {
+  const origin = process.env.TEM_READER_ORIGIN ?? 'http://127.0.0.1:' + (Number(process.env.PORT ?? 4173) + 2)
+  ensure(/^https?:\/\/[a-zA-Z0-9.-]+(:\d+)?$/.test(origin), '閱讀站來源網址無效')
+  return new URL(origin).origin
+}
+// The trusted checksum is in SQLite, outside the replaceable static files.
+function validOutput(db: Store, generation: string | undefined, digest: string | undefined) {
+  if (!generation || !/^[a-f0-9]{32}$/.test(generation) || !digest) return false
+  const site = resolve(db.dir, 'sites', generation)
+  try {
+    return existsSync(join(site, 'index.html')) && readerDigest(site) === digest
+  } catch {
+    return false
+  }
+}
 function buildSiteLocked(db: Store, reopen = false) {
   const dir = here(db)
   const catalog = baseline(db)
   const hash = commit(db, catalog, 'update catalog')
-  const site = resolve(db.dir, 'sites', hash)
-  if (!existsSync(join(site, 'index.html'))) {
-    const tmp = site + '-' + randomID()
+  const origin = readerOrigin()
+  const cacheKey = 'reader/' + sha(canonical({ hash, origin }))
+  const [generation, digest] = db.get(cacheKey)?.split('/') ?? []
+  let folder = generation,
+    checksum = digest
+  if (reopen || !validOutput(db, generation, digest)) {
+    folder = randomID()
+    const tmp = resolve(db.dir, 'sites', folder)
     const builder = resolve('dist/reader/rebuild.mjs')
     execFileSync(
       process.execPath,
@@ -380,10 +433,11 @@ function buildSiteLocked(db: Store, reopen = false) {
         builder,
         db.get('public')!,
         tmp,
+        origin,
       ],
       { cwd: dir, timeout: 120000, env: { PATH: process.env.PATH } },
     )
-    renameSync(tmp, site)
+    checksum = readerDigest(tmp)
   }
   db.tx(() => {
     ensure(mainTip(db) === hash, '建置期間出版庫已更新')
@@ -393,14 +447,16 @@ function buildSiteLocked(db: Store, reopen = false) {
       db.set('quarantine', 'checked')
     }
     const link = join(db.dir, '.next')
-    if (existsSync(link)) unlinkSync(link)
-    symlinkSync(join('sites', hash), link, 'dir')
+    db.set(cacheKey, folder + '/' + checksum)
+    rmSync(link, { force: true })
+    symlinkSync(join('sites', folder), link, 'dir')
     renameSync(link, join(db.dir, 'site'))
   })
   return hash
 }
 
 type Job = { k: string; id: string; dest: string; message: string; tries: number }
+const publicationKey = (r: Row) => 'pub/' + r.article + '/' + r.revision.root
 const followKey = (r: Row) => 'follow/' + r.id + '/' + r.followUp + '/' + r.editor
 const needsFollowUp = (r: Row, now: number) =>
   now >= r.followUp && ((r.status === 'Submitted' && !r.responded) || r.status === 'Delayed')
@@ -412,7 +468,7 @@ export function due(db: Store) {
         r.status = 'Publishing'
         r.version++
         db.save(r)
-        db.enqueue('pub/' + r.article + '/' + r.revision.root, r.id, 'publish', '出版')
+        db.enqueue(publicationKey(r), r.id, 'publish', '出版')
       }
       if (needsFollowUp(r, now)) {
         db.enqueue(followKey(r), r.id, r.editor, '請跟進審稿進度')
@@ -437,14 +493,12 @@ function deliver(db: Store, job: Job) {
   const { k, id, dest } = job
   const r = db.getPaper(id)?.row
   if (dest === 'publish') {
-    if (!r || r.status !== 'Publishing') return 'cancelled'
+    if (!r || r.status !== 'Publishing' || k !== publicationKey(r)) return 'cancelled'
     const result = publishLocked(db, r)
     db.tx(() => {
       const latest = db.getPaper(id)?.row
       ensure(
-        latest?.status === 'Publishing' &&
-          latest.version === r.version &&
-          latest.revision.root === r.revision.root,
+        latest?.status === 'Publishing' && latest.version === r.version && publicationKey(latest) === k,
         '發行狀態已變更',
       )
       r.releases.push({
@@ -461,7 +515,7 @@ function deliver(db: Store, job: Job) {
       r.status = 'Published'
       r.version++
       r.updated = db.clock()
-      notify(db, r, '文章已出刊，正式領款暫緩')
+      notify(db, r, '文章已出刊，正式領款暫緩', false, 'publish')
       db.record('system', r.id, 'published', r.status)
       db.save(r)
       db.enqueue(k + '/site', id, 'site', '更新閱讀站')
@@ -490,12 +544,18 @@ function deliver(db: Store, job: Job) {
     db.enqueue(k + '/mirror', id, 'mirror', '同步撤稿')
   } else if (dest === 'site') {
     buildSiteLocked(db)
+    if (k.startsWith('dictionary/')) db.enqueue(k + '/mirror', id, 'mirror', '同步詞典')
     if (k.startsWith('remove/')) db.run('DELETE FROM settings WHERE k=?', 'pending-retraction/' + id)
   } else if (dest === 'mirror') mirrorLocked(db)
   else if (
     !r ||
     !db.user(dest) ||
     (!r.reviewers.includes(dest) && r.editor !== dest) ||
+    (k.startsWith('decision/') &&
+      !k.startsWith(['decision', r.status, r.id, r.version, dest, ''].join('/'))) ||
+    (k.startsWith(r.id + '/') &&
+      job.message === '已排入出版' &&
+      (r.status !== 'Scheduled' || !k.startsWith(r.id + '/' + r.version + '/'))) ||
     (k.startsWith('follow/') && (!needsFollowUp(r, db.clock()) || k !== followKey(r) || dest !== r.editor))
   )
     return 'cancelled'

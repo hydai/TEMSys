@@ -229,7 +229,7 @@ export class Store {
     for (const item of items) {
       const t = JSON.parse(item.value) as Term
       const k = t.language + ':' + t.from
-      if (item.approved ? seen.has(k) : !pending) continue
+      if (seen.has(k) || (!item.approved && !pending)) continue
       if (item.approved) seen.add(k)
       if ((t as Term & { deleted?: boolean }).deleted) continue
       result.push({ ...t, version: item.version, approved: !!item.approved })

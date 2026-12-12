@@ -3,7 +3,6 @@ import { serveStatic } from '@hono/node-server/serve-static'
 import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { join, resolve } from 'node:path'
-import { existsSync } from 'node:fs'
 import { z } from 'zod'
 import { Store, Problem, ensure } from '../packages/store.ts'
 import { writerAction, staffAction, overview } from '../packages/editorial.ts'
@@ -17,11 +16,22 @@ const dir = resolve(process.env.TEM_DATA ?? '.local/runtime')
 const db = new Store(dir)
 const base = Number(process.env.PORT ?? 4173)
 ensure(db.get('restored') !== 'hold', '復原核對尚未完成')
-if (!existsSync(join(dir, 'site', 'index.html')) && process.env.TEM_JOB_MODE !== 'worker') buildSite(db)
 if (process.env.TEM_JOB_MODE === 'worker') {
   work(db)
   setInterval(() => work(db), 3000)
 } else {
+  // Keep the editorial API and retraction worker available while the reader
+  // waits for an authoritative snapshot, including after a partial restore.
+  let readerReady = false
+  function prepareReader() {
+    try {
+      buildSite(db)
+      readerReady = true
+    } catch {
+      setTimeout(prepareReader, 5000)
+    }
+  }
+  prepareReader()
   for (const [offset, mode] of ['author', 'staff', 'reader'].entries()) {
     const app = new Hono()
     const port = base + offset
@@ -104,6 +114,7 @@ if (process.env.TEM_JOB_MODE === 'worker') {
     if (mode === 'reader')
       app.use('*', async (c, next) => {
         if (
+          !readerReady ||
           db.get('quarantine') === 'hold' ||
           db.one("SELECT 1 FROM settings WHERE k LIKE 'pending-retraction/%'")
         )

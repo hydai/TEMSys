@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   mkdtempSync,
+  copyFileSync,
   renameSync,
   readlinkSync,
   mkdirSync,
@@ -338,8 +339,14 @@ test('authorized release recovers Git write, independent build, consent, correct
   approve()
   consent()
   schedule()
+  // The first worker committed its release but crashed before acknowledging the job.
+  const expired = 'pub/' + row().article + '/' + row().releases[0].root
+  db.run("UPDATE outbox SET state='running',until_at=0 WHERE k=?", expired)
   work(db)
+  assert.equal(db.one<{ state: string }>('SELECT state FROM outbox WHERE k=?', expired)?.state, 'cancelled')
   assert.equal(row().releases.length, 2)
+  assert.match(readFileSync(join(dir, 'site', 'search.json'), 'utf8'), /更正標題/)
+  assert.equal(readFileSync(join(dir, 'mirror', 'LATEST'), 'utf8'), row().releases[1].commit)
   assert.equal(row().royaltyTitle, title)
   assert.equal(row().revision.previous, row().releases[0].root)
   const safe = join(tmp, 'newer')
@@ -840,6 +847,13 @@ test('a valid pre-retraction bundle cannot replace a withdrawn edition', async (
     site = readlinkSync(join(dir, 'site'))
   assert.notEqual(head, old)
   assert.ok(!db.get('pending-retraction/' + row().id))
+  const currentBundle = join(dir, 'mirror', head + '.bundle')
+  copyFileSync(join(dir, 'mirror', old + '.bundle'), currentBundle)
+  mirror(db)
+  const restored = join(tmp, 'bundle-check')
+  git(tmp, 'clone', '--quiet', currentBundle, restored)
+  assert.equal(git(restored, 'rev-parse', 'HEAD'), head)
+  assert.equal(inspect(restored, new Set([db.get('public')!])).editions.length, 0)
   renameSync(here(db), join(tmp, 'newer'))
   git(tmp, 'clone', '--quiet', join(dir, 'mirror', old + '.bundle'), here(db))
   assert.equal(inspect(here(db), new Set([db.get('public')!])).editions.length, 1)
@@ -891,4 +905,138 @@ test('legacy author proofs require the matching private approval to upgrade', as
   verifyRestoredLibrary(db)
   assert.equal(inspect(dir, trusted).catalog[0].entries[0].authorHash, authorHash(signature))
   assert.equal(db.get('restored'), 'hold')
+})
+
+test('reopening quarantine repairs stale pages, indexes and both archives', async (t) => {
+  const { db, dir, ready, row } = await fixture(t)
+  ready()
+  work(db)
+  db.set('quarantine', 'hold')
+  const site = join(dir, 'site')
+  const files = ['search.json', 'offline.zip', 'source.zip', 'read/' + row().article + '/index.html']
+  for (const file of files) writeFileSync(join(site, file), 'STALE')
+  writeFileSync(join(site, 'withdrawn.html'), 'STALE')
+  unquarantine(db)
+  assert.equal(db.get('quarantine'), 'checked')
+  for (const file of files) assert.notEqual(readFileSync(join(site, file)).toString('utf8', 0, 5), 'STALE')
+  assert.equal(existsSync(join(site, 'withdrawn.html')), false)
+})
+
+test('managed RSS and sitemap follow the configured origin even at the same Git tip', async (t) => {
+  const { db, dir, row, ready } = await fixture(t)
+  const original = { ...process.env }
+  t.after(() => {
+    for (const k of ['PORT', 'TEM_READER_ORIGIN']) {
+      if (original[k] === undefined) delete process.env[k]
+      else process.env[k] = original[k]
+    }
+  })
+  const check = (origin: string) => {
+    for (const file of ['feed.xml', 'sitemap.xml']) {
+      const xml = readFileSync(join(dir, 'site', file), 'utf8')
+      assert.ok(xml.includes(origin + '/read/' + row().article + '/'), xml)
+    }
+  }
+  delete process.env.TEM_READER_ORIGIN
+  process.env.PORT = '23245'
+  ready()
+  work(db)
+  check('http://127.0.0.1:23247')
+  process.env.TEM_READER_ORIGIN = 'https://reader.example.org'
+  assert.equal(buildSite(db), row().releases[0].commit)
+  check('https://reader.example.org')
+})
+
+test('large signed glossary blobs survive subsequent builds', async (t) => {
+  const { db } = await fixture(t)
+  db.tx(() => {
+    for (let i = 0; i < 1700; i++)
+      db.run(
+        'INSERT INTO terms(value,approved) VALUES(?,1)',
+        canonical({
+          from: 'term' + i,
+          to: '譯名',
+          language: 'zh-TW',
+          context: '詞'.repeat(140),
+          exceptions: ['例'.repeat(45)],
+          aliases: [],
+        }),
+      )
+  })
+  const hash = buildSite(db)
+  assert.ok(readFileSync(join(here(db), 'glossary.json')).length > 1024 * 1024)
+  assert.equal(buildSite(db), hash)
+})
+
+test('internal events do not collide or change the author version', async (t) => {
+  const { db, submit, run, row, action, users } = await fixture(t)
+  submit()
+  run('editor', 'assign', { reviewers: ['referee', 'newbie'] })
+  const before = row().version
+  const data = { body: '先核對', internal: true, required: false, anchor: null }
+  const first = action('comment', data)
+  staffAction(db, users.referee, first)
+  staffAction(db, users.referee, first)
+  run('referee', 'comment', { ...data, body: '再確認' })
+  run('referee', 'vote')
+  run('newbie', 'vote')
+  work(db)
+  assert.equal(row().version, before)
+  assert.equal(row().threads.length, 2)
+  const notices = overview(db, db.session(users.editor)).notifications
+  assert.equal(notices.filter((n) => n.message.includes('內部')).length, 2)
+  assert.equal(notices.filter((n) => n.message.includes('審查結論')).length, 2)
+})
+
+test('cancelled schedules do not deliver stale publication requests', async (t) => {
+  for (const withdraw of [false, true]) {
+    const { db, ready, run, author, users } = await fixture(t)
+    ready()
+    if (withdraw) run(author, 'withdraw')
+    else run('editor', 'cancel')
+    work(db)
+    const notices = overview(db, db.session(users.editor)).notifications
+    assert.ok(!notices.some((n) => n.message === '已排入出版'))
+    assert.ok(notices.some((n) => /取消|撤回/.test(n.message)))
+  }
+})
+
+const termFixture = {
+  from: 'rollup',
+  to: '彙總',
+  language: 'zh-TW',
+  context: '二層',
+  aliases: [],
+  exceptions: [],
+}
+test('older pending glossary proposals cannot shadow publication or rollback', async (t) => {
+  const { db, run, submit, author } = await fixture(t)
+  submit()
+  run(author, 'term', termFixture)
+  run(author, 'term', { ...termFixture, to: '彙整' })
+  run('editor', 'termApproval', { version: 2 })
+  assert.throws(() => run('editor', 'termApproval', { version: 1 }), /更新/)
+  assert.deepEqual(
+    db.terms(true).map((t) => t.version),
+    [2],
+  )
+  run('editor', 'termRevert', { version: 2 })
+  assert.equal(db.terms().length, 0)
+  assert.throws(() => run('editor', 'termApproval', { version: 1 }), /更新/)
+})
+
+test('glossary-only releases and reversions update the advertised mirror', async (t) => {
+  const { db, run, submit, author, dir, tmp } = await fixture(t)
+  submit()
+  run(author, 'term', termFixture)
+  for (const op of ['termApproval', 'termRevert']) {
+    run('editor', op, { version: 1 })
+    work(db)
+    const hash = readFileSync(join(dir, 'mirror', 'LATEST'), 'utf8')
+    assert.equal(hash, git(here(db), 'rev-parse', 'HEAD'))
+    const target = join(tmp, op)
+    git(tmp, 'clone', '--quiet', join(dir, 'mirror', hash + '.bundle'), target)
+    const snapshot = inspect(target, new Set([db.get('public')!]))
+    assert.equal(snapshot.glossary.length, op === 'termApproval' ? 1 : 0)
+  }
 })
