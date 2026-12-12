@@ -9,6 +9,7 @@ import {
   here,
   mainTip,
   createPublicationBundle,
+  verifyHistory,
   buildSite,
   verifyLibrary,
   verifyRestoredLibrary,
@@ -65,6 +66,17 @@ export async function snapshot(db: Store, target: string, password: string) {
     ensure(!db.one("SELECT 1 FROM outbox WHERE dest='retract' AND state<>'done'"), '請先完成撤稿同步')
     await backup(db.db, join(tmp, 'data'))
     createPublicationBundle(db, resolve(tmp, 'history'), tip)
+    // Verify the objects and ledger that will actually travel together.
+    const repo = resolve(tmp, 'verify.git')
+    git(tmp, 'clone', '--bare', '--quiet', '--branch', 'main', resolve(tmp, 'history'), repo)
+    git(repo, 'fsck', '--full', '--strict', '--no-dangling')
+    ensure(git(repo, 'rev-parse', 'HEAD') === tip, '備份套件版本不符')
+    const ledger = new DatabaseSync(join(tmp, 'data'), { readOnly: true })
+    try {
+      verifyHistory(db, repo, tip, ledger)
+    } finally {
+      ledger.close()
+    }
     const mark = checkpoint(db)
     ensure(before === mark, '資料異動，請重試')
     const pack = encrypt(

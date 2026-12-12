@@ -413,17 +413,18 @@ function retract(db: Store, r: Row) {
 export function mirror(db: Store) {
   return exclusive(db, () => mirrorLocked(db))
 }
-function verifyHistory(db: Store, dir: string, tip: string) {
+export function verifyHistory(db: Store, dir: string, tip: string, ledger = db.db) {
   // A bundle exports every ancestor, even if a later commit removed a file.
   // Compare the actual bundle's complete linear history to the private ledger.
-  const mismatch = '鏡像含未核准的出版歷史，請先復原'
+  const mismatch = '套件含未核准的出版歷史，請先復原'
   ensure(git(dir, 'rev-parse', '--is-shallow-repository') === 'false', mismatch)
+  const lookup = ledger.prepare('SELECT v FROM settings WHERE k=?')
   let expected = tip
   let legacy = false
   for (const line of gitOutput(db, dir, 'rev-list', '--parents', tip).trim().split('\n')) {
     const [hash, parent = '', extra] = line.split(' ')
     ensure(hash === expected && !extra, mismatch)
-    const recorded = db.get('publication-parent/' + hash)
+    const recorded = lookup.get('publication-parent/' + hash)?.v
     // An independently audited, pinned legacy tip authenticates only the
     // pre-ledger prefix. It cannot excuse a gap between recorded publications.
     if (recorded === undefined && hash === process.env.TEM_REVIEWED_LEGACY_TIP) legacy = true
@@ -471,9 +472,10 @@ export function buildSite(db: Store) {
 }
 export function unquarantine(db: Store) {
   return exclusive(db, () => {
+    const hold = { id: db.get('quarantine-id') }
     ensure(!db.one("SELECT 1 FROM settings WHERE k LIKE 'pending-retraction/%'"), '撤稿尚未同步')
     verifyLibrary(db)
-    return buildSiteLocked(db, true)
+    return buildSiteLocked(db, hold)
   })
 }
 function readerOrigin() {
@@ -521,7 +523,7 @@ function buildSnapshot(db: Store, hash: string, tmp: string, origin: string) {
     rmSync(input, { recursive: true, force: true })
   }
 }
-function buildSiteLocked(db: Store, reopen = false) {
+function buildSiteLocked(db: Store, reopen?: { id: string | undefined }) {
   const base = baseline(db)
   const hash = commit(db, base, 'update catalog')
   const { catalog } = base
@@ -534,7 +536,7 @@ function buildSiteLocked(db: Store, reopen = false) {
   const active = join(db.dir, 'site')
   const previous = existsSync(active) ? /^sites\/([a-f0-9]{32})$/.exec(readlinkSync(active))?.[1] : undefined
   const [generation, digest] = db.get(cacheKey)?.split('/') ?? []
-  const rebuild = reopen || !validOutput(db, generation, digest)
+  const rebuild = !!reopen || !validOutput(db, generation, digest)
   const folder = rebuild ? randomID() : generation
   const tmp = join(sites, folder)
   const link = join(db.dir, '.next')
@@ -548,6 +550,7 @@ function buildSiteLocked(db: Store, reopen = false) {
       reconcile(db, catalog)
       ensure(glossary === canonical(approvedGlossary(db)), '建置期間核准詞典已更新')
       if (reopen) {
+        ensure(db.get('quarantine-id') === reopen.id, '建置期間已再次暫停，請重新核對', 409)
         ensure(!db.one("SELECT 1 FROM settings WHERE k LIKE 'pending-retraction/%'"), '撤稿尚未同步')
         db.set('quarantine', 'checked')
       }

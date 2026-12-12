@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs'
 import { Store, ensure, secret } from '../packages/store.ts'
 import { buildSite, mirror, work, here, unquarantine, verifyLibrary } from '../packages/publisher.ts'
 import { snapshot, recover, purge, resume } from '../packages/recovery.ts'
-import { roles } from '../packages/shared.ts'
+import { randomID, roles } from '../packages/shared.ts'
 process.umask(0o077)
 const [op, a, b, c] = process.argv.slice(2)
 const dir = resolve(process.env.TEM_DATA ?? '.local/runtime')
@@ -82,7 +82,11 @@ if (op === 'restore') {
         resume(db)
         break
       case 'quarantine':
-        db.set('quarantine', 'hold')
+        // Interrupt even an in-progress rebuild without taking its publisher lock.
+        db.tx(() => {
+          db.set('quarantine', 'hold')
+          db.set('quarantine-id', randomID())
+        })
         break
       case 'unquarantine':
         unquarantine(db)

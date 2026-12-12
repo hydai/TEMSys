@@ -1316,6 +1316,30 @@ test('legacy author proofs require the matching private approval to upgrade', as
   assert.equal(db.get('restored'), 'hold')
 })
 
+test('an emergency hold during reopening supersedes the hold being released', async (t) => {
+  const { db, dir } = await fixture(t)
+  buildSite(db)
+  const site = readlinkSync(join(dir, 'site'))
+  const hold = () =>
+    execFileSync(process.execPath, ['tools/manage.ts', 'quarantine'], {
+      env: { ...process.env, TEM_DATA: dir },
+    })
+  hold()
+  const tx = db.tx.bind(db)
+  // An independent operator interrupts the build just before promotion.
+  db.tx = <T>(fn: () => T) => {
+    hold()
+    return tx(fn)
+  }
+  assert.throws(() => unquarantine(db), /暫停/)
+  assert.equal(db.get('quarantine'), 'hold')
+  assert.equal(readlinkSync(join(dir, 'site')), site)
+  assert.deepEqual(readdirSync(join(dir, 'sites')), [site.slice(6)])
+  db.tx = tx
+  unquarantine(db)
+  assert.equal(db.get('quarantine'), 'checked')
+})
+
 test('reopening quarantine repairs stale pages, indexes and both archives', async (t) => {
   const { db, dir, ready, row } = await fixture(t)
   ready()
@@ -1558,8 +1582,8 @@ test('a failed publication cannot leave files in the next manuscript or block re
   assert.ok(!readdirSync(dir).some((name) => name.startsWith('publication-')))
 })
 
-test('mirror refuses untrusted reader contents even with an intact signed catalog', async (t) => {
-  const { db, dir } = await fixture(t)
+test('mirror and backup refuse untrusted reader history even with an intact signed catalog', async (t) => {
+  const { db, dir, tmp } = await fixture(t)
   buildSite(db)
   const original = mirror(db)
   for (const file of ['rebuild.mjs', 'extra.txt']) {
@@ -1572,9 +1596,16 @@ test('mirror refuses untrusted reader contents even with an intact signed catalo
     const unexpected = git(here(db), 'rev-parse', 'HEAD')
     const repaired = buildSite(db)
     assert.throws(() => mirror(db), /歷史/)
+    const path = join(tmp, 'unapproved.tem')
+    const rejectBackup = async () => {
+      await assert.rejects(snapshot(db, path, 'test only recovery secret'), /歷史/)
+      assert.ok(!existsSync(path) && !existsSync(path + '.checkpoint'))
+    }
+    await rejectBackup()
     process.env.TEM_REVIEWED_LEGACY_TIP = unexpected
     try {
       assert.throws(() => mirror(db), /歷史/)
+      await rejectBackup()
     } finally {
       delete process.env.TEM_REVIEWED_LEGACY_TIP
     }
@@ -1602,16 +1633,27 @@ test('withdrawal cancels queued review tasks but still reaches all assigned staf
   assert.equal(db.all("SELECT * FROM outbox WHERE state<>'cancelled' AND message<>'已撤回'").length, 0)
 })
 
-test('only an independently pinned pre-ledger history can seed a legacy mirror', async (t) => {
-  const { db, ready } = await fixture(t)
+test('only an independently pinned pre-ledger history can seed a legacy mirror or backup', async (t) => {
+  const { db, ready, tmp } = await fixture(t)
   const trusted = buildSite(db)
   db.run("DELETE FROM settings WHERE k LIKE 'publication-parent/%'")
   ready()
   work(db)
   assert.throws(() => mirror(db), /歷史/)
+  const path = join(tmp, 'legacy.tem')
+  const pass = 'test only recovery secret'
+  await assert.rejects(snapshot(db, path, pass), /歷史/)
   process.env.TEM_REVIEWED_LEGACY_TIP = trusted
   try {
     assert.equal(mirror(db), git(here(db), 'rev-parse', 'HEAD'))
+    await snapshot(db, path, pass)
+    const target = join(tmp, 'legacy-restored')
+    recover(target, path, path + '.checkpoint', pass)
+    const restored = new Store(target, db.clock)
+    t.after(() => restored.close())
+    resume(restored)
+    work(restored)
+    assert.equal(readFileSync(join(target, 'mirror/LATEST'), 'utf8'), git(here(db), 'rev-parse', 'HEAD'))
   } finally {
     delete process.env.TEM_REVIEWED_LEGACY_TIP
   }
