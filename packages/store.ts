@@ -3,7 +3,7 @@ import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypt
 import { mkdirSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { sha } from './proofs.ts'
-import { randomID, type Row, type Role, type Staff, type Term } from './shared.ts'
+import { randomID, staffPassword, type Row, type Role, type Staff, type Term } from './shared.ts'
 export class Problem extends Error {
   status: number
   constructor(status: number, message: string) {
@@ -32,7 +32,7 @@ export class Store {
     this.db.exec(
       `PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;`,
     )
-    if (this.one<{ user_version: number }>('PRAGMA user_version')!.user_version > 2)
+    if (this.one<{ user_version: number }>('PRAGMA user_version')!.user_version > 3)
       throw Error('資料庫版本過新')
     this.db.exec(`BEGIN IMMEDIATE;
  CREATE TABLE IF NOT EXISTS staff(name TEXT PRIMARY KEY,role TEXT NOT NULL,active INTEGER NOT NULL,digest TEXT,salt TEXT,passkey TEXT);
@@ -70,7 +70,9 @@ export class Store {
           )
         }
       }
-      this.db.exec('PRAGMA user_version=2; COMMIT;')
+      if (!this.one("SELECT 1 FROM pragma_table_info('staff') WHERE name='accountVersion'"))
+        this.db.exec('ALTER TABLE staff ADD COLUMN accountVersion INTEGER NOT NULL DEFAULT 1')
+      this.db.exec('PRAGMA user_version=3; COMMIT;')
     } catch (error) {
       this.db.exec('ROLLBACK')
       this.db.close()
@@ -110,15 +112,16 @@ export class Store {
     ensure(
       /^[a-z][a-z0-9_-]{2,31}$/.test(name) &&
         !['author', 'system', 'publish', 'site', 'mirror', 'retract'].includes(name) &&
-        password.length >= 12,
+        staffPassword.safeParse(password).success,
       '帳號或密碼格式不符',
       422,
     )
     const salt = secret()
     const digest = scryptSync(password, salt, 32).toString('hex')
     this.run(
-      `INSERT INTO staff VALUES(?,?,?,?,?,NULL) ON CONFLICT(name) DO UPDATE SET
- role=excluded.role,active=excluded.active,salt=excluded.salt,digest=excluded.digest,passkey=NULL`,
+      `INSERT INTO staff(name,role,active,digest,salt) VALUES(?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET
+ role=excluded.role,active=excluded.active,salt=excluded.salt,digest=excluded.digest,passkey=NULL,
+ accountVersion=staff.accountVersion+1`,
       name,
       role,
       +active,
@@ -128,7 +131,9 @@ export class Store {
     this.run('DELETE FROM sessions WHERE name=?', name)
   }
   staff() {
-    return this.all<Staff>('SELECT name,role,active FROM staff ORDER BY name').map((s) => ({
+    return this.all<Staff & { accountVersion: number }>(
+      'SELECT name,role,active,accountVersion FROM staff ORDER BY name',
+    ).map((s) => ({
       ...s,
       active: !!s.active,
     }))

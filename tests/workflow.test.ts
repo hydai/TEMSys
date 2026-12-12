@@ -206,7 +206,7 @@ test('scope, challenge expiry, tamper, replays, quota, recovery, lock and staff 
   assert.throws(() => run('newbie', 'read'))
   run('editor', 'assign', { reviewers: ['newbie'] })
   assert.throws(() => run('referee', 'read'))
-  run('keeper', 'staff', { name: 'newbie', active: false, role: 'reviewer' })
+  run('keeper', 'staff', { ...db.staff().find((s) => s.name === 'newbie')!, active: false })
   assert.throws(() => db.session(users.newbie))
   assert.throws(() => run('editor', 'accept'))
 })
@@ -736,7 +736,7 @@ test('revoking a reviewer cancels scheduled publication with audit, author and e
   ready()
   const before = row()
   tick(1000)
-  run('keeper', 'staff', { name: 'referee', active: false, role: 'reviewer' })
+  run('keeper', 'staff', { ...db.staff().find((s) => s.name === 'referee')!, active: false })
   const after = row()
   assert.equal(after.status, 'InReview')
   assert.equal(after.consent, undefined)
@@ -1186,5 +1186,81 @@ test('only an independently pinned pre-ledger history can seed a legacy mirror',
     assert.equal(mirror(db), git(here(db), 'rev-parse', 'HEAD'))
   } finally {
     delete process.env.TEM_REVIEWED_LEGACY_TIP
+  }
+})
+
+test('an older admin form cannot undo suspension, overwrite a reset or change the role', async (t) => {
+  const { db, run, action } = await fixture(t)
+  db.manage('steward', 'admin', 'another-admin-password')
+  const token = db.login('steward', 'another-admin-password')
+  const account = () => db.staff().find((s) => s.name === 'newbie')!
+  const original = account()
+  run('keeper', 'staff', { ...original, active: false })
+  const stale = (changes: Record<string, unknown>) =>
+    assert.throws(() => staffAction(db, token, action('staff', { ...original, ...changes })), { status: 409 })
+  stale({ password: 'new-password-test' })
+  stale({ role: 'editor' })
+  assert.equal(account().active, false)
+  assert.equal(account().role, 'reviewer')
+  assert.throws(() => db.login('newbie', 'new-password-test'))
+  run('keeper', 'staff', { ...account(), active: true })
+  stale({ password: 'new-password-test' })
+  const beforeReset = account()
+  run('keeper', 'staff', { ...beforeReset, password: 'confirmed-account-reset' })
+  assert.throws(
+    () => staffAction(db, token, action('staff', { ...beforeReset, password: 'another-password' })),
+    { status: 409 },
+  )
+  assert.ok(db.login('newbie', 'confirmed-account-reset'))
+  assert.throws(
+    () =>
+      run('keeper', 'staff', { name: 'newbie', role: 'editor', active: true, password: 'another-password' }),
+    { status: 409 },
+  )
+})
+
+test('rejection and retraction cancel queued review tasks but keep the final decision and release jobs', async (t) => {
+  for (const correction of [false, true]) {
+    const { db, run, ready, submit, assign, users, row, dir } = await fixture(t)
+    if (correction) {
+      ready()
+      work(db)
+      run('editor', 'correct', { summary: '請更新段落' })
+      run('editor', 'retract', { reason: '已公開的撤稿理由' })
+    } else {
+      submit()
+      assign()
+      run('editor', 'reject', { reason: '不符徵稿範圍' })
+    }
+    work(db)
+    const obsolete = correction ? '請提供更正版本' : '已安排審稿'
+    const decision = correction ? '已撤稿' : '退稿'
+    for (const name of ['editor', 'referee']) {
+      const notices = overview(db, db.session(users[name])).notifications
+      assert.ok(!notices.some((n) => n.message === obsolete))
+      assert.ok(notices.some((n) => n.message.startsWith(decision)))
+    }
+    if (correction) {
+      assert.equal(db.get('pending-retraction/' + row().id), undefined)
+      assert.equal(readFileSync(join(dir, 'mirror', 'LATEST'), 'utf8'), git(here(db), 'rev-parse', 'HEAD'))
+    }
+  }
+})
+
+test('upgrading a v2 database preserves staff roles and initializes the account version', (t) => {
+  mkdirSync('.local', { recursive: true })
+  const dir = mkdtempSync(resolve('.local', 'schema-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const old = new DatabaseSync(join(dir, 'journal.db'))
+  old.exec(`CREATE TABLE staff(name TEXT PRIMARY KEY,role TEXT NOT NULL,active INTEGER NOT NULL,digest TEXT,salt TEXT,passkey TEXT);
+    INSERT INTO staff VALUES('retired','editor',0,NULL,NULL,NULL);
+    PRAGMA user_version=2;`)
+  old.close()
+  const db = new Store(dir)
+  try {
+    assert.deepEqual(db.staff(), [{ name: 'retired', role: 'editor', active: false, accountVersion: 1 }])
+    assert.equal(db.one<{ user_version: number }>('PRAGMA user_version')?.user_version, 3)
+  } finally {
+    db.close()
   }
 })

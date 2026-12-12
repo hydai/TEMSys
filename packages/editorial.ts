@@ -21,6 +21,7 @@ import {
   randomID,
   roles,
   signatureSchema,
+  staffPassword,
   statuses,
   text,
   termSchema,
@@ -63,7 +64,7 @@ export function overview(db: Store, s: Staff) {
   const rows = db.papers().filter((r) => admin || access(s, r))
   return {
     staff: s,
-    people: db.staff(),
+    people: db.staff().map((s) => (admin ? s : { name: s.name, role: s.role, active: s.active })),
     terms: db.terms(s.role === 'editor'),
     rows: rows
       .map((r) => (admin ? { ...common(r), title: '稿件 ' + r.id.slice(0, 8) } : common(r)))
@@ -303,16 +304,24 @@ function execute(db: Store, a: Actor, b: Action): unknown {
     } else {
       ensure(admin)
       if (action === 'staff') {
-        const { name, role, active, password } = z
+        const { name, role, active, password, accountVersion } = z
           .strictObject({
             name: text(32),
             role: z.enum(roles),
             active: z.boolean(),
-            password: z.string().min(12).max(128).optional(),
+            password: staffPassword.optional(),
+            accountVersion: z.int().nonnegative().default(0),
           })
           .parse(data)
         ensure(name !== staff!.name && name !== 'author' && name !== 'system')
         const existing = db.staff().find((user) => user.name === name)
+        // Compare the version captured when the administrator selected this
+        // account, under the same BEGIN IMMEDIATE as the credential or role write.
+        ensure(
+          (existing?.accountVersion ?? 0) === accountVersion,
+          '帳號已變更，請更新清單並重新選取帳號',
+          409,
+        )
         if (!active || role !== 'editor')
           ensure(!db.papers().some((r) => r.editor === name && !finished(r.status)), '請先移交責任稿件', 409)
         ensure(
@@ -323,7 +332,12 @@ function execute(db: Store, a: Actor, b: Action): unknown {
         if (password) db.manage(name, role, password, active)
         else {
           ensure(existing, '新增帳號需要密碼', 422)
-          db.run('UPDATE staff SET active=?,role=? WHERE name=?', +active, role, name)
+          db.run(
+            'UPDATE staff SET active=?,role=?,accountVersion=accountVersion+1 WHERE name=?',
+            +active,
+            role,
+            name,
+          )
           db.run('DELETE FROM sessions WHERE name=?', name)
         }
         if (!active || role !== 'reviewer')
@@ -572,13 +586,6 @@ function execute(db: Store, a: Actor, b: Action): unknown {
       if (r.releases.length) cancelCorrection(r)
       else r.status = 'Withdrawn'
       r.scheduled = 0
-      // Cancel the old review before queuing the withdrawal. A withdrawn
-      // correction returns to Published, with its site and mirror jobs intact.
-      db.run(
-        `UPDATE outbox SET state='cancelled' WHERE id=? AND dest IN (SELECT name FROM staff)
-         AND state IN ('pending','running','failed')`,
-        r.id,
-      )
       msg = '已撤回'
       break
     case 'consent': {
@@ -764,6 +771,14 @@ function execute(db: Store, a: Actor, b: Action): unknown {
     r.updated = now
     r.version++
   }
+  // A cancelled correction can return to Published. Close the review by
+  // action, keeping publication jobs and the new terminal notice intact.
+  if (['withdraw', 'reject', 'retract'].includes(action))
+    db.run(
+      `UPDATE outbox SET state='cancelled' WHERE id=? AND dest IN (SELECT name FROM staff)
+       AND state IN ('pending','running','failed')`,
+      r.id,
+    )
   db.record(actorName(a), r.id, action, r.status)
   notify(db, r, msg, internal, action)
   db.save(r)

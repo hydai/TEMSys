@@ -48,11 +48,13 @@ if (op === 'restore') {
       }
       case 'account': {
         const role = roles.find((r) => r === b)
-        ensure(
-          a && role && process.env.TEM_INITIAL_PASSWORD && !db.staff().some((x) => x.name === a),
-          'account <name> <role> 僅新增帳號',
-        )
-        db.manage(a, role, process.env.TEM_INITIAL_PASSWORD)
+        db.tx(() => {
+          ensure(
+            a && role && process.env.TEM_INITIAL_PASSWORD && !db.staff().some((x) => x.name === a),
+            'account <name> <role> 僅新增帳號',
+          )
+          db.manage(a, role, process.env.TEM_INITIAL_PASSWORD)
+        })
         break
       }
       case 'invite':

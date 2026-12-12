@@ -19,6 +19,7 @@ export const media = ['動畫', '音訊', '宣傳', '摘要'] as const
 export type Medium = (typeof media)[number]
 export const aiLevels = ['未使用', '文法校正', '大綱建議', '部分生成', '其他'] as const
 export const rewards = ['領取', '捐給 TEM', '放棄', '待決'] as const
+export const staffPassword = z.string().min(12).max(128)
 export const roles = ['admin', 'editor', 'reviewer'] as const
 export type Role = (typeof roles)[number]
 export const license = 'CC-BY-SA-4.0'

@@ -30,16 +30,17 @@ import {
 
 type Dashboard = {
   staff: Staff
-  people: Staff[]
+  people: (Staff & { accountVersion?: number })[]
   rows: (Row & { title: string; seq: number })[]
   terms: Term[]
   notifications: { id: string; message: string; due: number }[]
   reports: { k: string; state: string }[]
   audit: { at: number; actor: string; action: string; state: string }[]
 }
-function Admin({ db, run, invite }: { db: Dashboard; run: Run; invite: string }) {
+function Admin({ db, run, invite, busy }: { db: Dashboard; run: Run; invite: string; busy: boolean }) {
   const [name, setName] = useState(''),
     [password, pw] = useState(''),
+    [accountVersion, selectVersion] = useState(0),
     [role, setRole] = useState<Staff['role']>('reviewer'),
     [active, enable] = useState(true)
   return (
@@ -53,9 +54,10 @@ function Admin({ db, run, invite }: { db: Dashboard; run: Run; invite: string })
               {s.role} · {s.active ? '有效' : '停用'}
             </small>
             <button
-              disabled={db.staff.name === s.name}
+              disabled={busy || db.staff.name === s.name}
               onClick={() => {
                 setName(s.name)
+                selectVersion(s.accountVersion ?? 0)
                 setRole(s.role)
                 enable(s.active)
                 pw('')
@@ -68,38 +70,53 @@ function Admin({ db, run, invite }: { db: Dashboard; run: Run; invite: string })
         <form
           onSubmit={(e) => {
             e.preventDefault()
-            run('staff', { name, role, active, ...(password ? { password } : {}) })
+            run('staff', { name, role, active, accountVersion, ...(password ? { password } : {}) }).then(
+              (saved) => {
+                if (saved) {
+                  selectVersion(0)
+                  setName('')
+                  setRole('reviewer')
+                  enable(true)
+                }
+              },
+            )
             pw('')
           }}
         >
-          <Field label="帳號">
-            <input
-              required
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="英文字母開頭，3 到 32 字元"
-            />
-          </Field>
-          <Field label="角色">
-            <select value={role} onChange={(e) => setRole(e.target.value as Staff['role'])}>
-              {roles.map((r) => (
-                <option key={r}>{r}</option>
-              ))}
-            </select>
-          </Field>
-          <Field label="新密碼" hint="新增或復原時填寫。更改密碼會撤銷通行密鑰。">
-            <input
-              minLength={12}
-              type="password"
-              autoComplete="new-password"
-              value={password}
-              onChange={(e) => pw(e.target.value)}
-            />
-          </Field>
-          <label>
-            <input type="checkbox" checked={active} onChange={(e) => enable(e.target.checked)} /> 啟用帳號　
-          </label>
-          <button>儲存權限</button>
+          <fieldset className="draft-fields" disabled={busy}>
+            <Field label="帳號">
+              <input
+                required
+                value={name}
+                onChange={(e) => {
+                  selectVersion(0)
+                  setName(e.target.value)
+                }}
+                placeholder="英文字母開頭，3 到 32 字元"
+              />
+            </Field>
+            <Field label="角色">
+              <select value={role} onChange={(e) => setRole(e.target.value as Staff['role'])}>
+                {roles.map((r) => (
+                  <option key={r}>{r}</option>
+                ))}
+              </select>
+            </Field>
+            <Field label="新密碼" hint="新增或復原時填寫。更改密碼會撤銷通行密鑰。">
+              <input
+                minLength={12}
+                maxLength={128}
+                type="password"
+                autoComplete="new-password"
+                value={password}
+                onChange={(e) => pw(e.target.value)}
+              />
+            </Field>
+            <label>
+              <input type="checkbox" checked={active} onChange={(e) => enable(e.target.checked)} /> 啟用帳號　
+            </label>
+            <button>儲存權限</button>
+          </fieldset>
         </form>
         <h2>逐稿權限</h2>
         {db.rows.map((r) => (
@@ -161,7 +178,8 @@ function Admin({ db, run, invite }: { db: Dashboard; run: Run; invite: string })
 function Decisions({ db, r, run, result }: { db: Dashboard; r: Row; run: Run; result: string }) {
   const [reviewers, assign] = useState(r.reviewers),
     [when, schedule] = useState(''),
-    [reason, note] = useState('')
+    [reason, note] = useState(''),
+    [statement, setStatement] = useState('')
   const [level, vote] = useState('20,80'),
     [route, setRoute] = useState('mail')
   const s = r.status
@@ -366,11 +384,17 @@ function Decisions({ db, r, run, result }: { db: Dashboard; r: Row; run: Run; re
       {editor && r.releases.length > 0 && s !== 'Retracted' && (
         <details>
           <summary>更正與撤稿</summary>
-          <textarea aria-label="更正或撤稿原因" value={reason} onChange={(e) => note(e.target.value)} />
-          {s === 'Published' && <button onClick={() => run('correct', { summary: reason })}>開啟更正</button>}
+          <Field label="公開的更正或撤稿原因">
+            <textarea value={statement} onChange={(e) => setStatement(e.target.value)} />
+          </Field>
+          {s === 'Published' && (
+            <button onClick={() => run('correct', { summary: statement })}>開啟更正</button>
+          )}
           <button
             className="danger"
-            onClick={() => window.confirm('撤稿後主站將顯示原因。繼續？') && run('retract', { reason })}
+            onClick={() =>
+              window.confirm('撤稿後主站將顯示原因。繼續？') && run('retract', { reason: statement })
+            }
           >
             確認撤稿
           </button>
@@ -603,7 +627,7 @@ function Desk() {
         </button>
       </div>
       {db.staff.role === 'admin' ? (
-        <Admin db={db} run={run} invite={invite} />
+        <Admin db={db} run={run} invite={invite} busy={busy} />
       ) : row ? (
         <Reading
           key={row.id + row.revision.seq}

@@ -56,7 +56,7 @@ export async function passkey(db: Store, token: string, origin: string, data: un
     ensure(result.verified && result.registrationInfo && db.session(token).name === name)
     const c = result.registrationInfo.credential
     db.run(
-      'UPDATE staff SET passkey=? WHERE name=?',
+      'UPDATE staff SET passkey=?,accountVersion=accountVersion+1 WHERE name=?',
       JSON.stringify({ ...c, publicKey: Buffer.from(c.publicKey).toString('base64') }),
       name,
     )

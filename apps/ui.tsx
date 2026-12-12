@@ -44,16 +44,17 @@ export async function post<T>(path: string, data: unknown = {}, token = ''): Pro
       headers: { 'Content-Type': 'application/json', ...(token ? { 'X-Tem-Token': token } : {}) },
       body: JSON.stringify(data),
     })
+    if (token && r.status === 401) throw new SessionExpired('請重新登入')
     json = await r.json()
     if (r.status >= 500 || !json || typeof json !== 'object') throw Error('伺服器回應異常')
   } catch (e) {
+    if (e instanceof SessionExpired) throw e
     if (path === 'message') {
       const body = data as { action?: string; request?: Action }
       if ((body.request?.action ?? body.action) !== 'read') throw new UnconfirmedWrite()
     }
     throw e
   }
-  if (token && r.status === 401) throw new SessionExpired('請重新登入')
   if (!r.ok) throw Error(json.error ?? '操作失敗')
   return json as T
 }

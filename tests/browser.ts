@@ -21,6 +21,9 @@ const db = new Store(tmp)
 const password = 'synthetic-sample'
 db.manage('editor', 'editor', password)
 db.manage('referee', 'reviewer', password)
+db.manage('keeper', 'admin', password)
+db.manage('steward', 'admin', password)
+db.manage('trainee', 'reviewer', password)
 const invite = db.invite()
 const otherInvite = db.invite()
 buildSite(db)
@@ -59,7 +62,7 @@ function loseReply(page: Page, action: string) {
   return retry
 }
 const retryText = '未收到完整回應，請以相同內容重試'
-const checkingExpiry = new Set<Page>()
+const expectedFailures = new Map<Page, number>()
 async function submitWithFailedRead(page: Page, submit: string, action: string, status: string) {
   const requests: string[] = []
   const observe = (req: import('playwright').Request) => {
@@ -82,8 +85,8 @@ async function newPage(n: number, width = 1360) {
   page.setDefaultTimeout(6500)
   page.on('pageerror', (e) => errors.push(e.name + ' ' + e.message + ' ' + e.stack?.slice(0, 300)))
   page.on('console', (m) => {
-    if (checkingExpiry.has(page) && m.location().url === root(1) + '/api/message' && m.text().includes('401'))
-      return
+    const status = expectedFailures.get(page)
+    if (status && m.location().url === root(1) + '/api/message' && m.text().includes(String(status))) return
     if (m.type() === 'error') errors.push(m.text().slice(0, 200))
   })
   await page.route('**/*', async (route) => {
@@ -506,10 +509,20 @@ try {
   const sessions = new Store(tmp)
   sessions.run("DELETE FROM sessions WHERE name='editor'")
   sessions.close()
-  checkingExpiry.add(editor)
+  expectedFailures.set(editor, 401)
+  await editor.route(
+    '**/api/message',
+    async (route) => {
+      const response = await route.fetch()
+      if (response.status() !== 401) errors.push('Expected expired session')
+      await route.fulfill({ status: 401, body: '' })
+    },
+    { times: 1 },
+  )
   await click(editor, '計算評級')
   await visible(editor, '請重新登入')
-  checkingExpiry.delete(editor)
+  expectedFailures.delete(editor)
+  assert.equal(await editor.evaluate(() => sessionStorage.getItem('tem.staff')), null)
   assert.equal(await editor.getByLabel('帳號').inputValue(), '')
   await editor.getByLabel('帳號').fill('editor')
   await editor.locator('[type=password]').fill(password)
@@ -712,6 +725,61 @@ try {
     assert.equal(keys[1], keys[2])
     await second.unroute('**/api/message', intercept)
   }
+  await click(editor, '稿件清單')
+  await editor.locator('.row').filter({ hasText: '驗證一棵 Merkle Tree' }).click()
+  await visible(editor, '已出刊')
+  await editor.getByText('更正與撤稿', { exact: true }).click()
+  const statement = editor.getByLabel('公開的更正或撤稿原因')
+  await statement.fill('補充資料')
+  await click(editor, '開啟更正')
+  await visible(editor, '待修訂')
+  await click(author, '更新進度')
+  await visible(author, '待修訂')
+  await author.getByPlaceholder('逐項回覆…').fill('已補充')
+  await click(author, '回覆')
+  await author.getByText(/必要 · 待確認/).waitFor()
+  await click(author, '撰寫新版')
+  await author.getByLabel('文章標題').fill('更新 Merkle Tree 說明')
+  await author.getByLabel(/已檢查內文/).check()
+  await click(author, '送回修訂')
+  await visible(author, '已修訂')
+  await click(editor, '更新')
+  await click(editor, '交回重審')
+  await visible(editor, '審稿中')
+  await editor.getByText('延遲或退稿', { exact: true }).click()
+  const note = editor.getByPlaceholder('給作者的說明')
+  await note.fill('PRIVATE_EXPLANATION')
+  await editor.getByText('更正與撤稿', { exact: true }).click()
+  assert.equal(await statement.inputValue(), '')
+  await statement.fill('已公開的撤稿說明')
+  assert.equal(await note.inputValue(), 'PRIVATE_EXPLANATION')
+  await click(editor, '確認撤稿')
+  await visible(editor, '已撤稿')
+
+  async function manageAccount(name: string) {
+    const admin = await newPage(1)
+    await admin.getByLabel('帳號').fill(name)
+    await admin.locator('[type=password]').fill(password)
+    await click(admin, '登入')
+    await admin
+      .locator('.accountline')
+      .filter({ hasText: 'trainee' })
+      .getByRole('button', { name: '管理' })
+      .click()
+    return admin
+  }
+  const keeper = await manageAccount('keeper')
+  const steward = await manageAccount('steward')
+  await keeper.getByLabel('啟用帳號').uncheck()
+  await click(keeper, '儲存權限')
+  await keeper.locator('.accountline').filter({ hasText: 'trainee' }).getByText(/停用/).waitFor()
+  await click(steward, '更新')
+  await steward.locator('.accountline').filter({ hasText: 'trainee' }).getByText(/停用/).waitFor()
+  await steward.getByLabel('新密碼').fill('new-local-test-password')
+  expectedFailures.set(steward, 409)
+  await click(steward, '儲存權限')
+  await visible(steward, '帳號已變更，請更新清單並重新選取帳號')
+  expectedFailures.delete(steward)
   const mobile = await newPage(0, 390)
   await visible(mobile, '投稿設定')
   await mobile.screenshot({ path: screens + '/mobile.png', fullPage: true })

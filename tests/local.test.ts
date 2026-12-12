@@ -103,3 +103,17 @@ test(
     assert.ok(existsSync(resolve(dir, 'dist/reader/rebuild.mjs')))
   },
 )
+
+test('account CLI accepts the login password limits and refuses out-of-range passwords', (t) => {
+  mkdirSync('.local', { recursive: true })
+  const dir = mkdtempSync(resolve('.local', 'account-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  for (const length of [11, 12, 128, 129]) {
+    const password = 'p'.repeat(length)
+    const result = spawnSync(process.execPath, ['tools/manage.ts', 'account', 'user' + length, 'reviewer'], {
+      env: { ...process.env, TEM_DATA: dir, TEM_INITIAL_PASSWORD: password },
+      encoding: 'utf8',
+    })
+    assert.equal(result.status, length === 12 || length === 128 ? 0 : 1, 'password length ' + length)
+  }
+})

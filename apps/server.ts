@@ -4,6 +4,7 @@ import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { join, resolve } from 'node:path'
 import { z } from 'zod'
+import { staffPassword } from '../packages/shared.ts'
 import { Store, Problem, ensure } from '../packages/store.ts'
 import { writerAction, staffAction, overview } from '../packages/editorial.ts'
 import { publicIssuer, issue } from '../packages/issuer.ts'
@@ -83,7 +84,7 @@ if (process.env.TEM_JOB_MODE === 'worker') {
     if (mode === 'staff') {
       app.post('/api/login', async (c) => {
         const { name, password } = z
-          .strictObject({ name: z.string().max(32), password: z.string().max(128) })
+          .strictObject({ name: z.string().max(32), password: staffPassword })
           .parse(await c.req.json())
         return c.json({ token: db.login(name, password) })
       })
