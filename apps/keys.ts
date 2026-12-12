@@ -1,6 +1,7 @@
 import { encode, randomID, authorization, type Action, keySchema, id, statuses } from '../packages/shared.ts'
 import { z } from 'zod'
 import { post, UnconfirmedWrite } from './ui.tsx'
+import type { Packet } from '../packages/quota.ts'
 export type Kit = { id: string; secret: string; key: string }
 const pack = (bytes: ArrayBuffer) =>
   btoa(String.fromCharCode(...new Uint8Array(bytes)))
@@ -38,7 +39,7 @@ async function wrap(password: string, salt: string) {
     ['encrypt', 'decrypt'],
   )
 }
-export async function encrypt(kit: Kit, password: string) {
+async function seal(value: Kit | Packet, password: string, purpose: string) {
   const salt = randomID(),
     iv = crypto.getRandomValues(new Uint8Array(12))
   return JSON.stringify({
@@ -47,26 +48,35 @@ export async function encrypt(kit: Kit, password: string) {
     iv: pack(iv.buffer),
     cipher: pack(
       await crypto.subtle.encrypt(
-        { name: 'AES-GCM', iv },
+        { name: 'AES-GCM', iv, additionalData: encode(purpose) },
         await wrap(password, salt),
-        encode(JSON.stringify(kit)),
+        encode(JSON.stringify(value)),
       ),
     ),
   })
 }
+async function unseal(file: string, password: string, purpose: string) {
+  const { salt, iv, cipher, v } = JSON.parse(file)
+  if (v !== 1) throw Error()
+  return JSON.parse(
+    new TextDecoder().decode(
+      await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: unpack(iv), additionalData: encode(purpose) },
+        await wrap(password, salt),
+        unpack(cipher),
+      ),
+    ),
+  )
+}
+// Empty additional data keeps existing v1 manuscript kits readable.
+const creditPurpose = 'tem-credit-backup-v1'
+export const encryptPacket = (packet: Packet, password: string) => seal(packet, password, creditPurpose)
+export const decryptPacket = (file: string, password: string): Promise<unknown> =>
+  unseal(file, password, creditPurpose)
+export const encrypt = (kit: Kit, password: string) => seal(kit, password, '')
 export async function decrypt(file: string, password: string) {
   try {
-    const { salt, iv, cipher, v } = JSON.parse(file)
-    if (v !== 1) throw Error()
-    const kit = JSON.parse(
-      new TextDecoder().decode(
-        await crypto.subtle.decrypt(
-          { name: 'AES-GCM', iv: unpack(iv) },
-          await wrap(password, salt),
-          unpack(cipher),
-        ),
-      ),
-    )
+    const kit = await unseal(file, password, '')
     id.parse(kit.id)
     keySchema.parse(kit.key)
     keySchema.parse(kit.secret)

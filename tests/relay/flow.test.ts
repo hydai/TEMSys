@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { createDecipheriv, generateKeyPairSync, pbkdf2Sync } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
@@ -83,15 +84,19 @@ async function review(page: Page, db: Store, id: string, backup: string) {
   assert.equal(paper().row.revision.seq, 2)
 }
 
-test('two author profiles submit three papers through the isolated relay, then recover, revise, sign and publish', async (t) => {
-  const { origin, db, parent, grants, flows, received, logBytes } = await fixture(t)
-  const browser = await chromium.launch(
+function launch() {
+  return chromium.launch(
     process.env.TEM_CHROME
       ? { executablePath: process.env.TEM_CHROME }
       : existsSync(chromium.executablePath())
         ? {}
         : { channel: 'chrome' },
   )
+}
+
+test('two author profiles submit three papers through the isolated relay, then recover, revise, sign and publish', async (t) => {
+  const { origin, db, parent, grants, flows, received, logBytes } = await fixture(t)
+  const browser = await launch()
   const submissions: { key: string; request: Action; nonce: string; profile: string }[] = []
   const profiles = ['PROFILE_CANARY_ONE', 'PROFILE_CANARY_TWO']
   let external = 0,
@@ -146,6 +151,8 @@ test('two author profiles submit three papers through the isolated relay, then r
       await (await dl).saveAs(i ? backup + i : backup)
       await p.getByLabel('已保存復原包及密碼').check()
       await p.getByLabel('一次性投稿額度').fill(grants[i])
+      await click(p, '預先領取額度')
+      await visible(p, '額度已就緒')
       await p.getByLabel(/已檢查內文/).check()
       await click(p, '送出投稿')
       if (!i) {
@@ -197,7 +204,7 @@ test('two author profiles submit three papers through the isolated relay, then r
   )
   const issuance = received.filter((r) => r.role === 'issuer')
   assert.equal(issuance.length, 3)
-  assert.ok(issuance.every((r) => r.fields.join(',') === 'blinded,grant' && !r.data.length))
+  assert.ok(issuance.every((r) => r.fields.join(',') === 'blinded,grant,issuerId' && !r.data.length))
   const messages = received.filter((r) => r.role === 'editorial' && r.fields.length)
   assert.ok(
     messages.length > 4 && messages.every((r) => r.fields.join(',') === 'key,nonce,request,signature'),
@@ -251,4 +258,198 @@ test('two author profiles submit three papers through the isolated relay, then r
   t.diagnostic(
     'Observed 2 profiles at the local client, 3 grants at the issuer and 3 distinct submission keys at TEM. No tested profile markers in either store or the restored editorial snapshot.',
   )
+})
+
+const creditPassword = 'PROFILE_CANARY_CREDIT_PASSWORD'
+// Read the downloaded envelope independently. In particular an issued
+// credential must no longer contain a grant or unblinding information.
+function contentsOfPacket(path: string) {
+  const { salt, iv, cipher } = JSON.parse(readFileSync(path, 'utf8'))
+  const key = pbkdf2Sync(creditPassword, salt, 600000, 32, 'sha256')
+  const bytes = Buffer.from(cipher, 'base64url')
+  const dec = createDecipheriv('aes-256-gcm', key, Buffer.from(iv, 'base64url'))
+  dec.setAAD(Buffer.from('tem-credit-backup-v1'))
+  dec.setAuthTag(bytes.subarray(-16))
+  return JSON.parse(Buffer.concat([dec.update(bytes.subarray(0, -16)), dec.final()]).toString())
+}
+async function saveCredit(p: Page, path: string, ready: boolean) {
+  await p.getByText(ready ? '備份額度' : '備份待簽請求', { exact: true }).click()
+  await p.getByLabel('額度檔密碼').fill(creditPassword)
+  const dl = p.waitForEvent('download')
+  await click(p, ready ? '下載額度檔' : '下載待簽檔')
+  await (await dl).saveAs(path)
+  return contentsOfPacket(path)
+}
+async function loadCredit(p: Page, path: string, wrongPassword = false) {
+  await p.getByText('從加密檔匯入', { exact: true }).click()
+  await p.getByLabel('待簽檔或額度檔').setInputFiles(path)
+  if (wrongPassword) {
+    await p.getByLabel('額度檔密碼').fill(password)
+    await click(p, '匯入額度檔')
+    await visible(p, '無法匯入，請核對額度檔、密碼與簽發公鑰')
+    assert.equal(await p.getByLabel('一次性投稿額度').inputValue(), '')
+  }
+  await p.getByLabel('額度檔密碼').fill(creditPassword)
+  await click(p, '匯入額度檔')
+}
+
+test('the browser recovers an interrupted issuance and uses three encrypted credits in a different order', async (t) => {
+  const { origin, db, parent, grants, received, logBytes } = await fixture(t)
+  const browser = await launch()
+  const attempts: string[] = [],
+    submissions: Action[] = []
+  const ready = grants.slice(0, 3).map((_, i) => join(parent, 'credit-' + i + '.json'))
+  const pending = join(parent, 'pending.json')
+  let external = 0
+  let lostReplacement = false
+  try {
+    const context = await browser.newContext({ serviceWorkers: 'block' })
+    context.setDefaultTimeout(8000)
+    await context.route('**/*', async (route) => {
+      const req = route.request()
+      const url = new URL(req.url())
+      if (url.origin !== origin) {
+        external++
+        return route.abort()
+      }
+      if (url.pathname === '/api/issue') {
+        attempts.push(req.postData()!)
+        if (attempts.length <= 2) {
+          const result = await route.fetch({ maxRedirects: 0 })
+          assert.equal(result.status(), 200)
+          return route.fulfill({ status: attempts.length === 1 ? 503 : 200, json: {} })
+        }
+      }
+      if (url.pathname === '/api/message') {
+        const { request } = req.postDataJSON()
+        if (request.action === 'submit') {
+          if (submissions[0]?.id === request.id) {
+            // No delivery of the second credit. Both writes look ambiguous.
+            lostReplacement = true
+            return route.fulfill({ status: 503, json: {} })
+          }
+          submissions.push(request)
+          const result = await route.fetch({ maxRedirects: 0 })
+          assert.equal(result.status(), 201)
+          return route.fulfill({ status: 503, json: {} })
+        }
+        if (request.action === 'read' && submissions.length === 3) {
+          // A legacy read cannot identify which submission succeeded.
+          const result = await route.fetch({ maxRedirects: 0 })
+          const row = await result.json()
+          delete row.submissionOp
+          return route.fulfill({ response: result, json: row })
+        }
+      }
+      return route.continue()
+    })
+    const start = async () => {
+      const page = await context.newPage()
+      await page.goto(origin)
+      return page
+    }
+    for (let i = 0; i < 3; i++) {
+      let p = await start()
+      await p.getByLabel('一次性投稿額度').fill(grants[i])
+      if (!i) {
+        const saved = await saveCredit(p, pending, false)
+        assert.equal(attempts.length, 0)
+        const replacement = generateKeyPairSync('rsa', { modulusLength: 2048 }).publicKey.export({
+          format: 'jwk',
+        })
+        await p.route('**/api/issuer', (route) => route.fulfill({ json: replacement }), { times: 1 })
+        await click(p, '以原請求領取')
+        await visible(p, '簽發公鑰不符')
+        assert.equal(attempts.length, 0)
+        await click(p, '以原請求領取')
+        await visible(p, '伺服器回應異常')
+        assert.deepEqual(JSON.parse(attempts[0]), saved.pending.request)
+        await p.close()
+        p = await start()
+        await loadCredit(p, pending, true)
+        await visible(p, '待確認簽發')
+        assert.equal(attempts.length, 1)
+        await click(p, '以原請求領取')
+        await visible(p, '簽發回應不完整，請重試原請求')
+        await click(p, '以原請求領取')
+      } else await click(p, '預先領取額度')
+      await visible(p, '額度已就緒')
+      const packet = await saveCredit(p, ready[i], true)
+      assert.deepEqual(Object.keys(packet), ['credit'])
+      assert.deepEqual(Object.keys(packet.credit).sort(), ['message', 'proof'])
+      assert.equal(await p.evaluate(() => localStorage.length + sessionStorage.length), 0)
+      await p.close()
+    }
+    assert.equal(attempts.length, 5)
+    assert.equal(new Set(attempts.slice(0, 3)).size, 1)
+    assert.deepEqual(
+      attempts.map((a) => grants.indexOf(JSON.parse(a).grant)),
+      [0, 0, 0, 1, 2],
+    )
+    assert.ok(
+      received.every(
+        (r) => r.role === 'issuer' && r.fields.join(',') === 'blinded,grant,issuerId' && !r.marker,
+      ),
+    )
+    assert.equal(received.filter((r) => r.issued).length, 3)
+    assert.equal(db.papers().length, 0)
+    const ids: string[] = []
+    for (const i of [2, 0, 1]) {
+      const p = await start()
+      await loadCredit(p, ready[i])
+      await visible(p, '額度已就緒')
+      await click(p, '載入範例')
+      await p.getByLabel('文章標題').fill('合成測試稿件 ' + 'ABC'[i])
+      await p.getByLabel('本機加密密碼').fill(password)
+      const dl = p.waitForEvent('download')
+      await click(p, '建立並下載復原包')
+      const kit = await (await dl).path()
+      await p.getByLabel('已保存復原包及密碼').check()
+      await p.getByLabel(/已檢查內文/).check()
+      await click(p, '送出投稿')
+      await visible(p, '未收到完整回應，請以相同內容重試')
+      p.once('dialog', (dialog) => dialog.accept())
+      await click(p, '清除此頁額度')
+      await loadCredit(p, ready[i === 2 ? 0 : i])
+      await visible(p, '額度已就緒')
+      if (i === 2) {
+        await click(p, '送出投稿')
+        await visible(p, '未收到完整回應，請以相同內容重試')
+        assert.ok(lostReplacement)
+      }
+      await click(p, '取回稿件')
+      await p.getByLabel('復原檔').setInputFiles(kit)
+      await p.getByLabel('復原密碼').fill(password)
+      await click(p, '取回稿件與回覆')
+      await visible(p, '待分派')
+      await click(p, '回到未送出的新稿')
+      await visible(p, '撰寫新稿')
+      // Only the reimported credit matching a known accepted operation is spent.
+      assert.equal(await p.getByText('額度已就緒', { exact: true }).count(), i === 0 ? 0 : 1)
+      assert.ok(await p.getByRole('button', { name: '送出投稿' }).isDisabled())
+      const request = submissions.at(-1)!
+      assert.deepEqual(request.data.invite, contentsOfPacket(ready[i]).credit)
+      ids[i] = request.id
+      await p.close()
+    }
+    assert.equal(submissions.length, 3)
+    assert.equal(attempts.length, 5)
+    assert.equal(received.filter((r) => r.role === 'issuer').length, 5)
+    assert.equal(db.all('SELECT * FROM spent').length, 3)
+    assert.deepEqual(orderProbe(received, db, ids), { outstanding: [3, 2, 1], matches: 0 })
+    const saved = contentsOfPacket(pending).pending
+    absent(JSON.stringify(submissions) + contents(db), [
+      ...grants,
+      creditPassword,
+      saved.inv,
+      saved.request.blinded,
+    ])
+    assert.equal(logBytes(), 0)
+    assert.equal(external, 0)
+    t.diagnostic(
+      'Browser pre-issue A/B/C, two lost or incomplete responses for A, submit C/A/B. Three credits, three spends, 0/3 order matches.',
+    )
+  } finally {
+    await browser.close()
+  }
 })

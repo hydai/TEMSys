@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { createServer, type AddressInfo } from 'node:net'
 import { once } from 'node:events'
 import { sha } from '../../packages/proofs.ts'
-import { redeem } from '../../packages/quota.ts'
+import { finishCredit, prepareCredit, type Pending } from '../../packages/quota.ts'
 import { exchange, verifiedClient } from './client.ts'
 import { fixture, scratch, authorDir, pin } from './fixture.ts'
 
@@ -90,27 +90,27 @@ test('an unresponsive relay times out during handshake', async (t) => {
   )
 })
 
-test('a lost blind signature cannot be recovered by issuing the same grant again', async (t) => {
+test('a lost response can only be recovered through the original blinded request', async (t) => {
   const { origin, grants, db, received } = await fixture(t)
   const key = await fetch(origin + '/api/issuer').then((r) => r.json())
-  let attempts = 0
-  const issue = () =>
-    redeem(grants[0], key, async (body) => {
-      const res = await fetch(origin + '/api/issue', {
-        method: 'POST',
-        headers: { origin, 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      })
-      if (++attempts === 1) {
-        assert.equal(res.status, 200)
-        await res.body?.cancel()
-        throw Error('lost receipt')
-      }
-      assert.equal(res.status, 403)
-      throw Error('already issued')
+  const pending = await prepareCredit(grants[0], key)
+  const issue = (body: Pending['request']) =>
+    fetch(origin + '/api/issue', {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
     })
-  await assert.rejects(issue(), /lost receipt/)
-  await assert.rejects(issue(), /already issued/)
+  const lost = await issue(pending.request)
+  assert.equal(lost.status, 200)
+  await lost.body?.cancel()
+  const different = await prepareCredit(grants[0], key)
+  assert.equal((await issue(different.request)).status, 403)
+  await finishCredit(pending, async (request) => {
+    const response = await issue(request)
+    assert.equal(response.status, 200)
+    return (await response.json()).signature
+  })
+  assert.equal(received.filter((r) => r.role === 'issuer').length, 3)
   assert.equal(received.filter((r) => r.issued).length, 1)
   assert.equal(db.all('SELECT * FROM spent').length, 0)
   assert.equal(db.papers().length, 0)

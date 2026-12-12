@@ -32,6 +32,8 @@ import {
   policy,
   licenseURL,
   randomID,
+  encode,
+  hex,
   eligibility,
   type Draft,
   type Row,
@@ -39,9 +41,9 @@ import {
   type Medium,
 } from '../packages/shared.ts'
 import { createKit, send, signature, download, decrypt, encrypt, type Kit } from './keys.ts'
-import { redeem, type Credit } from '../packages/quota.ts'
+import { CreditPanel, type Quota } from './credit.tsx'
+import type { Credit } from '../packages/quota.ts'
 import {
-  post,
   Field,
   Shell,
   Checks,
@@ -103,6 +105,10 @@ function editableDraft(draft: Draft, base?: Draft): Draft {
   return base?.prior && !draft.prior ? { ...draft, prior: true, source: base.source } : draft
 }
 type Receipt = { kit: Kit; message: string; rotation?: 'confirmed' | 'pending' }
+async function creditFingerprint(credit: Credit) {
+  const bytes = encode('tem-local-credit-recovery-v1/' + credit.message)
+  return hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)))
+}
 function Author() {
   const [terms, setTerms] = useState<Term[]>([])
   const [drafts, saveDrafts] = useState<Record<string, Draft>>({}),
@@ -126,10 +132,12 @@ function Author() {
     if (!Array.isArray(value)) throw Error('無法取得詞典，請稍後重試')
     if (!controller.signal.aborted) setTerms(value)
   }
+  // Obtaining a credit alone must not contact the editorial service.
+  const writing = !!drafts.new
   useEffect(() => {
-    refreshTerms().catch(() => {})
+    if (row || writing) refreshTerms().catch(() => {})
     return () => glossary.current?.abort()
-  }, [row, edit])
+  }, [row, edit, writing])
   // Keep drafts in this tab only. Reading or replying can advance row.version
   // without changing the manuscript revision the local edits were based on.
   const draftKey = row ? row.id + '/' + (edit ?? row.revision.seq) : 'new'
@@ -146,14 +154,14 @@ function Author() {
     [restorePassword, unlock] = useState(''),
     [recoveryPassword, setRecoveryPassword] = useState(''),
     [publicationPassword, setPublicationPassword] = useState(''),
-    [invite, code] = useState(''),
+    [quota, setQuota] = useState<Quota>({ grant: '' }),
     [rights, choose] = useState(''),
     [permissions, permit] = useState<Medium[]>([])
   const [attest, attested] = useState(false),
     [signed, sign] = useState(false),
     [ready, confirm] = useState(false)
   const kit = row ? activeKit : newKit
-  const { write } = useWrites()
+  const { write, clearWrites } = useWrites()
   const replies = useReplyDrafts(row?.id)
   const { task, busy, alert, setNotice } = useTask()
   const file = useRef<HTMLInputElement>(null)
@@ -171,17 +179,27 @@ function Author() {
     })
     toggle(null)
   }
-  const credit = useRef<Credit | null>(null)
-  function consumeSubmission() {
-    credit.current = null
-    code('')
+  const credit = 'credit' in quota ? quota.credit : null
+  // Only this tab can match a random submission operation to a reimported
+  // credit. Do not retain a bearer proof or send the fingerprint to TEM.
+  const unconfirmed = useRef(new Map<string, string>())
+  function consumeSubmission(clearCredit: boolean) {
+    if (clearCredit) setQuota({ grant: '' })
+    unconfirmed.current.clear()
+    if (newKit) clearWrites(newKit.id)
     saveKit(null)
     confirm(false)
     attested(false)
   }
-  const refresh = async (k: Kit) => {
+  const refresh = async (k: Kit, reconcile = false) => {
     const r = await send<Row>(k, readCommand({ id: k.id, version: 0 }))
     if (r.id !== k.id || !r.revision) throw Error('稿件進度回應不完整')
+    if (reconcile && newKit?.id === k.id && newKit.key === k.key) {
+      const paid = r.submissionOp && unconfirmed.current.get(r.submissionOp)
+      // A legacy or unknown receipt retires the kit but proves nothing
+      // about the current credit. Preserve the draft and any replacement.
+      consumeSubmission(!!credit && !!paid && paid === (await creditFingerprint(credit)))
+    }
     acknowledge(null)
     load(r)
     toggle(null)
@@ -258,31 +276,30 @@ function Author() {
       if (output.unused) throw Error('請移除未引用的附件')
       if (!attest) throw Error('請先確認稿件已移除身分資訊')
       if (!kit) throw Error('請先下載復原包')
-      if (!row && (!ready || !invite)) throw Error('請確認復原包與一次性投稿額度')
-      if (!row && !credit.current) {
-        const issuer = await fetch('/api/issuer', { cache: 'no-store', credentials: 'omit' }).then((r) =>
-          r.json(),
-        )
-        credit.current = await redeem(
-          invite,
-          issuer,
-          async (req) => (await post<{ signature: string }>('issue', req)).signature,
-        )
-      }
+      if (!row && (!ready || !credit)) throw Error('請確認復原包並先領取投稿額度')
       if (stale) throw Error('請核對最新稿版後再送回修訂')
+      const fingerprint = !row && credit ? await creditFingerprint(credit) : null
       await write(
         kit.key,
         row ? 'revise' : 'submit',
         row ?? { id: kit.id, version: 0 },
-        row ? { draft, seq: edit } : { invite: credit.current, draft },
-        (request) => send(kit, request),
+        row ? { draft, seq: edit } : { invite: credit, draft },
+        async (request) => {
+          try {
+            return await send(kit, request)
+          } catch (error) {
+            if (fingerprint && error instanceof UnconfirmedWrite)
+              unconfirmed.current.set(request.op, fingerprint)
+            throw error
+          }
+        },
       )
       // Acknowledgement ends the write. Status reads have their own retry
       // path and cannot spend a second credit or resubmit a revision.
       const accepted = { kit, message: row ? '新版已送回' : '已收件，請保留復原包' }
       acknowledge(accepted)
       discard()
-      if (!row) consumeSubmission()
+      if (!row) consumeSubmission(true)
       await readReceipt(accepted)
     })
   const tools = (
@@ -306,7 +323,7 @@ function Author() {
             modeSet('撰寫')
           }}
         >
-          {drafts.new || newKit || invite ? '回到未送出的新稿' : '另寫新稿'}
+          {drafts.new || newKit || !('grant' in quota) || quota.grant ? '回到未送出的新稿' : '另寫新稿'}
         </button>
       )}
     </>
@@ -327,10 +344,7 @@ function Author() {
             const f = file.current?.files?.[0]
             if (!f || f.size > 4096) throw Error('請選擇復原包')
             const restored = await decrypt(await f.text(), restorePassword)
-            await refresh(restored)
-            // A successful manual read can also reconcile an ambiguous submit.
-            // Keep any edits made since then, but never reuse its spent key.
-            if (newKit?.id === restored.id && newKit.key === restored.key) consumeSubmission()
+            await refresh(restored, true)
           })
         }
       >
@@ -790,6 +804,7 @@ function Author() {
           </div>
         </section>
         <aside className="rail">
+          {!row && <CreditPanel quota={quota} setQuota={setQuota} task={task} />}
           <section className="card">
             <h2>
               <PenLine /> 投稿設定
@@ -880,15 +895,6 @@ function Author() {
                       <input type="checkbox" checked={ready} onChange={(e) => confirm(e.target.checked)} />{' '}
                       已保存復原包及密碼
                     </label>
-                    <Field label="一次性投稿額度">
-                      <input
-                        value={invite}
-                        onChange={(e) => {
-                          credit.current = null
-                          code(e.target.value.trim())
-                        }}
-                      />
-                    </Field>
                   </>
                 )}
               </>
@@ -927,7 +933,11 @@ function Author() {
                 )}
               </>
             )}
-            <button className="primary wide" disabled={busy || !kit || stale} onClick={submit}>
+            <button
+              className="primary wide"
+              disabled={busy || !kit || (!row && !credit) || stale}
+              onClick={submit}
+            >
               {row ? '送回修訂' : '送出投稿'}
               <ArrowRight />
             </button>

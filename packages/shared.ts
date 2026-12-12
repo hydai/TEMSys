@@ -101,6 +101,7 @@ export type Consent = {
 }
 export type Row = {
   id: string
+  submissionOp?: string
   article: string
   status: Status
   version: number

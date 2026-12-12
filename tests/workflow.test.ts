@@ -170,6 +170,8 @@ test('scope, challenge expiry, tamper, replays, quota, recovery, lock and staff 
   writerAction(db, env)
   assert.throws(() => writerAction(db, env), /失效/)
   assert.deepEqual(writerAction(db, envelope(author, body)), { ok: true, duplicate: true, id: body.id })
+  assert.equal((run(author, 'read') as { submissionOp?: string }).submissionOp, body.op)
+  assert.ok(!('submissionOp' in run('editor', 'read')))
   const b = keypair()
   assert.throws(() => writerAction(db, envelope(b, { ...body, id: randomID() })), /額度/)
   const prior = { ...draft, prior: true, source: 'synthetic' }
@@ -2046,7 +2048,7 @@ test('upgrading a v2 database preserves staff roles and initializes the account 
   const db = new Store(dir)
   try {
     assert.deepEqual(db.staff(), [{ name: 'retired', role: 'editor', active: false, accountVersion: 1 }])
-    assert.equal(db.one<{ user_version: number }>('PRAGMA user_version')?.user_version, 3)
+    assert.equal(db.one<{ user_version: number }>('PRAGMA user_version')?.user_version, 4)
   } finally {
     db.close()
   }

@@ -80,11 +80,13 @@ export function overview(db: Store, s: Staff) {
   }
 }
 function view(r: Row, a: Actor) {
-  // The rollback snapshot also contains IDs of internal discussions.
-  const { correctionThreads, ...visible } = r
+  // Only the submitting author needs the receipt. Never expose the rollback
+  // snapshot, which also contains IDs of internal discussions.
+  const { correctionThreads, submissionOp, ...visible } = r
   if (!author(a)) return visible
   return {
     ...visible,
+    submissionOp,
     editor: '',
     reviewers: [],
     votes: [],
@@ -208,6 +210,7 @@ function create(db: Store, a: Writer, b: Action) {
     now = db.clock()
   const r: Row = {
     id: b.id,
+    submissionOp: b.op,
     article,
     status: 'Submitted',
     version: 1,

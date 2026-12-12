@@ -8,12 +8,16 @@ import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { apiError, authorApi } from '../../apps/author-api.ts'
 import { Store } from '../../packages/store.ts'
+import { sha } from '../../packages/proofs.ts'
+import { canonical } from '../../packages/shared.ts'
 
 const role = process.argv[2]
 if (!process.send || (role !== 'issuer' && role !== 'editorial')) throw Error('Lab process only')
 process.umask(0o077)
 process.on('disconnect', () => process.exit())
 const db = new Store('data')
+// Count identical successful responses only once in this process's timing probe.
+const issuedRequests = new Set<string>()
 const app = new Hono()
 app.onError(apiError)
 app.notFound((c) => c.json({ error: '無此操作' }, 404))
@@ -24,7 +28,12 @@ app.use('*', async (c, next) => {
   const fields = Object.keys(body).sort()
   const data = Object.keys(body.request?.data ?? {}).sort()
   await next()
-  const issued = role === 'issuer' && c.req.path === '/api/issue' && c.res.status === 200
+  let issued = false
+  if (role === 'issuer' && c.req.path === '/api/issue' && c.res.status === 200) {
+    const digest = sha(canonical(body))
+    issued = !issuedRequests.has(digest)
+    issuedRequests.add(digest)
+  }
   const accepted = role === 'editorial' && c.res.status === 201 && !(await c.res.clone().json()).duplicate
   process.send!({
     type: 'received',

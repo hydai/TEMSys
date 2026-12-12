@@ -33,13 +33,15 @@ export class Store {
       this.db.exec(
         `PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;`,
       )
-      if (this.one<{ user_version: number }>('PRAGMA user_version')!.user_version > 3)
+      if (this.one<{ user_version: number }>('PRAGMA user_version')!.user_version > 4)
         throw Error('資料庫版本過新')
       this.db.exec(`BEGIN IMMEDIATE;
  CREATE TABLE IF NOT EXISTS staff(name TEXT PRIMARY KEY,role TEXT NOT NULL,active INTEGER NOT NULL,digest TEXT,salt TEXT,passkey TEXT);
  CREATE TABLE IF NOT EXISTS sessions(digest TEXT PRIMARY KEY,name TEXT REFERENCES staff,expires INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS challenges(nonce TEXT PRIMARY KEY,purpose TEXT NOT NULL,expires INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS invites(digest TEXT PRIMARY KEY);
+ CREATE TABLE IF NOT EXISTS issue_receipts(digest TEXT PRIMARY KEY,expires INTEGER NOT NULL) WITHOUT ROWID;
+ CREATE INDEX IF NOT EXISTS issue_expiry ON issue_receipts(expires);
  CREATE TABLE IF NOT EXISTS spent(digest TEXT PRIMARY KEY);
  CREATE TABLE IF NOT EXISTS papers(id TEXT PRIMARY KEY,author_key TEXT NOT NULL UNIQUE,doc TEXT NOT NULL CHECK(json_valid(doc)));
  CREATE TABLE IF NOT EXISTS old_keys(digest TEXT PRIMARY KEY);
@@ -72,7 +74,7 @@ export class Store {
       }
       if (!this.one("SELECT 1 FROM pragma_table_info('staff') WHERE name='accountVersion'"))
         this.db.exec('ALTER TABLE staff ADD COLUMN accountVersion INTEGER NOT NULL DEFAULT 1')
-      this.db.exec('PRAGMA user_version=3; COMMIT;')
+      this.db.exec('PRAGMA user_version=4; COMMIT;')
     } catch (error) {
       if (this.db.isTransaction) this.db.exec('ROLLBACK')
       this.db.close()

@@ -47,12 +47,15 @@ function quarantineStamp(db: DatabaseSync) {
 }
 // A separate copy of the latest checkpoint is needed to detect rollback.
 function checkpoint(db: Store, head = mainTip(db)) {
+  const receipts = db.all('SELECT digest,expires FROM issue_receipts ORDER BY digest')
   return canonical({
     head,
     staff: db.all('SELECT name,role,active,salt,passkey FROM staff ORDER BY name'),
     papers: db.all('SELECT id,author_key,doc FROM papers ORDER BY id').map((r) => sha(canonical(r))),
     spent: db.all('SELECT digest FROM spent ORDER BY digest'),
     invites: db.all('SELECT digest FROM invites ORDER BY digest'),
+    // A pre-v4 checkpoint has no retry records.
+    ...(receipts.length ? { receipts } : {}),
     access: db.get('public'),
   })
 }
