@@ -123,11 +123,25 @@ npm run check
 npm test
 python3 docs/examples/privacy_check.py
 npm run e2e
+npm run lab:relay
 ```
 
-`npm run ci` 串接上述四項。型別檢查、Node 整合測試、Python 3.10 以上的八組關聯案例及 Playwright 瀏覽器演練都使用合成資料。瀏覽器優先採用 Playwright 已安裝的 Chromium，否則尋找 Chrome，也可用 `TEM_CHROME` 指定本機執行檔。需要安裝時先執行 `npx playwright install chromium`。頁面向外請求會讓測試失敗。截圖只放在 `.local/screens`，未納入 Git。
+`npm run ci` 串接上述五項。型別檢查、Node 整合測試、Python 3.10 以上的八組關聯案例、Playwright 瀏覽器演練及隔離轉送實驗都使用合成資料。瀏覽器優先採用 Playwright 已安裝的 Chromium，否則尋找 Chrome，也可用 `TEM_CHROME` 指定本機執行檔。需要安裝時先執行 `npx playwright install chromium`。頁面向外請求會讓測試失敗。截圖只放在 `.local/screens`，未納入 Git。
 
 `npm run lint:article -- sample.md` 在本機檢查純文字稿。另可依序給定 `glossary.json` 和狀態檔，例如 `{"https://example.org/removed":404}`。失效連結會令指令失敗，未核對的外部網址只標示未驗證，不會發出請求。正式 CI 請勿把匿名稿件上傳到外部工作環境。
+
+### 重跑轉送實驗
+
+使用 macOS 或 Linux，需能執行 `openssl`、開啟本機回環連線與 Unix socket。先依上節備妥瀏覽器。從專案根目錄執行，無須啟動 demo、容器或建立實際帳號。
+
+```sh
+openssl version
+npm run lab:relay
+```
+
+這會先建置，再啟動短暫的作者端、轉送者、簽發端及收稿端。預設以本機建置輸出的 `dist/author.sha256` 作為實驗基準。它是 `dist/author/checksums.txt` 的 SHA-256。若要測試外部核對，從另一個已核對的建置取得這個值，設為 `TEM_LAB_AUTHOR_SHA256` 再執行。要檢查已解開的版本且避免重新建置，可在保留該環境變數時執行 `node --test tests/relay/*.test.ts`。核對失敗時先查明來源版本、相依套件或檔案差異。不要以待驗套件自己宣告的摘要取代外部基準。
+
+六項測試應全部通過，含故障與時序反例。工作目錄位於 `.local/relay-*`，測試結束即清除。若整個測試程序被強制終止，可能留下合成稿、測試金鑰和備份。確認該次程序已結束，只處理該次暫存目錄。交接時只保留程式版本、作者端摘要、欄位清單和彙總結果。判讀見 [S00 實驗紀錄](privacy.md#隔離轉送實驗)。
 
 ### 可選的 Semaphore 實驗
 

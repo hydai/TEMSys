@@ -21,6 +21,7 @@
 | [author.tsx](../apps/author.tsx)、[keys.ts](../apps/keys.ts)、[quota.ts](../packages/quota.ts) | 逐稿編輯、獨立金鑰、復原包、額度盲化及明文檢查 |
 | [staff.tsx](../apps/staff.tsx)、[ui.tsx](../apps/ui.tsx) | 審稿清單、比較、討論、核准、權限與素材工作 |
 | [server.ts](../apps/server.ts)、[passkey.ts](../packages/passkey.ts)、[issuer.ts](../packages/issuer.ts) | Hono 三個本機來源、工作人員驗證及額度簽發。測試版共用主機 |
+| [author-api.ts](../apps/author-api.ts)、[隔離實驗](../tests/relay/fixture.ts) | 共用簽發與收稿契約。日常服務掛載兩組路由，實驗分開信任與資料邊界 |
 | [shared.ts](../packages/shared.ts)、[editorial.ts](../packages/editorial.ts)、[store.ts](../packages/store.ts) | Zod 契約、狀態及授權檢查、SQLite WAL 交易及 outbox |
 | [render.ts](../packages/render.ts)、[passages.ts](../packages/passages.ts)、[lint.ts](../tools/lint.ts) | 預覽與出刊共用解析器、渲染文字定位、詞彙和離線連結檢查 |
 | [proofs.ts](../packages/proofs.ts)、[archive.ts](../packages/archive.ts)、[publisher.ts](../packages/publisher.ts) | 版本摘要與簽章、內容核對、Git 發行與鏡像、提醒及重試 |
@@ -71,7 +72,15 @@ A 是未發表、含圖片、兩處重複選文、程式碼和數學式的新稿
 
 依 [S00](privacy.md#s00-匿名界線) 整理每個觀察者能取得的欄位。執行離線腳本，再用合成稿實際走過原型，檢查各方能看到的資料與網路紀錄。
 
+[本機實驗](local.md#重跑轉送實驗)由測試控制端在暫存目錄產生兩份資料庫。簽發端保存 RSA 私鑰，收稿端的 `issuer` 設定僅含公鑰。啟動器用同一公鑰回應 `GET /api/issuer`，作者頁不向收稿端索取公鑰。測試控制端持有測試邀請碼與對照資料，負責啟停子程序、比對可見欄位和移除暫存檔。
+
+1. [啟動器](../tests/relay/client.ts)重算作者套件的完整檔案清單及摘要，拒絕缺檔、增檔、替換或連結。只提供核對過的檔案。驗證本機 Host、POST 來源與資料格式，以固定路徑重建 HTTP 請求，不複製瀏覽器標頭。
+2. [轉送程序](../tests/relay/forwarder.ts)的兩個回環連接埠各自只接往一個 Unix socket。啟動器固定兩張個別測試憑證，經轉送程序與[各服務](../tests/relay/service.ts)建立 TLS 1.3 連線。`POST /api/issue` 送簽發端，詞典、挑戰與稿件命令送收稿端。拒絕重新導向，連線與回應合計逾時 10 秒。轉送失敗回傳 503。
+3. 每次簽發、收稿由服務回報欄位名和結果類別。轉送者只回報目的服務、握手開頭、回應與明文標記檢查結果。實驗結束後只輸出摘要與彙總觀察。測試目錄未進入正式容器。
+
 **T00**　基準組只連到逐稿地址。加入常用信箱、登入、改址、備份或追蹤紀錄應能重現身分關聯，重用金鑰或地址應暴露跨稿關聯。未知的網路或主動攻擊風險維持未驗證。
+
+另跑[轉送驗收](privacy.md#隔離轉送實驗)。A、B 共用瀏覽器環境，C 作為對照。核對三個不同逐稿公鑰、收件回執遺失後只入帳一次、原封重送遭拒、跨稿讀取遭拒與同額度無法重用。以 A 的復原包讀回意見，逐項回覆、修訂、輪替、重新審稿、獨立簽章同意並出版。檢查子程序輸出、兩份資料庫、還原後的私有資料、Git 提交資訊和公開下載包。順序測試以第一次收件為準，保留立即使用與延後使用的反例。簽發回應遺失也應獨立測試。
 
 ## I01 編輯權限
 
@@ -197,7 +206,7 @@ A 是未發表、含圖片、兩處重複選文、程式碼和數學式的新稿
 
 | 項目 | 本次執行範圍 | 尚未涵蓋 |
 | --- | --- | --- |
-| T00 至 T06 | [八組關聯案例](privacy.md)、實際盲簽、挑戰過期、金鑰輪替、工作人員撤權、兩篇合成稿、重複選文、回覆及 72 小時提醒 | 獨立軟體發行、匿名轉送、真人試辦與第三方日誌 |
+| T00 至 T06 | [八組關聯案例](privacy.md)、[三稿轉送與時序對照](privacy.md#隔離轉送實驗)、實際盲簽、挑戰過期、金鑰輪替、工作人員撤權、重複選文、回覆及 72 小時提醒 | 跨組織軟體發行、獨立網路、串通、真人試辦與第三方日誌 |
 | T07 至 T09 | [瀏覽器測試](../tests/browser.ts)驗證桌機和手機版面、Passkey、復原包、程式碼和公式。[整合測試](../tests/workflow.test.ts)另驗圖檔、詞典回滾、連結狀態、改作及撤回 | 完整 Mermaid、真實連結探測、第三方授權人工審查 |
 | T10 至 T12 | macOS 和 Linux 重算 [S10 向量](publication.md#可重算的最小例子)、中斷補登、未授權檔案、Git Bundle 獨立建站、版本更正、撤稿及重試 | 跨管理域同步、清理外部快取與歷史副本 |
 | T13 | [合成事件回放](royalty.md)、兩條登記路徑、評級、改址、撤銷、重組、領取狀態 | 真實 ZK Email、代理合約、代幣與款項 |
