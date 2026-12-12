@@ -20,6 +20,7 @@ mkdirSync('.local', { recursive: true })
 const tmp = mkdtempSync(resolve('.local', 'e2e-'))
 const db = new Store(tmp)
 const password = 'synthetic-sample'
+const publicationPassword = 'synthetic-publication'
 db.manage('editor', 'editor', password)
 db.manage('referee', 'reviewer', password)
 db.manage('keeper', 'admin', password)
@@ -56,15 +57,18 @@ mkdirSync(screens, { recursive: true })
 const pages: Page[] = []
 // Send the first write to the real server, then truncate its response. The
 // second attempt must carry exactly the original command and a new nonce.
-const retries = new Map<Page, { action: string; commands: unknown[]; nonces: string[] }>()
+const retries = new Map<Page, Map<string, { commands: unknown[]; nonces: string[] }>>()
 function loseReply(page: Page, action: string) {
-  const retry = { action, commands: [] as unknown[], nonces: [] as string[] }
-  retries.set(page, retry)
+  const retry = { commands: [] as unknown[], nonces: [] as string[] }
+  if (!retries.has(page)) retries.set(page, new Map())
+  retries.get(page)!.set(action, retry)
   return retry
 }
 const retryText = '未收到完整回應，請以相同內容重試'
 const expectedFailures = new Map<Page, number>()
-async function submitWithFailedRead(page: Page, submit: string, action: string, status: string) {
+async function writeWithFailedRead(page: Page, submit: string, action: string, status: string) {
+  // Let the preceding progress read finish before intercepting the next one.
+  await button(page, submit).waitFor()
   const requests: string[] = []
   const observe = (req: import('playwright').Request) => {
     if (req.url().endsWith('/api/message')) requests.push(req.postDataJSON().request.action)
@@ -96,7 +100,8 @@ async function newPage(n: number, width = 1360) {
       errors.push('External request')
       return route.abort()
     }
-    if (n === 0 && req.postData()?.includes(password)) errors.push('Local passphrase sent')
+    if (n === 0 && [password, publicationPassword].some((secret) => req.postData()?.includes(secret)))
+      errors.push('Local passphrase sent')
     if (n === 0 && req.url().endsWith('/api/message') && req.postData()?.includes(invite))
       errors.push('Grant sent with manuscript')
     if (n === 0 && req.url().endsWith('/api/issue') && req.postData()?.includes('Merkle'))
@@ -132,11 +137,11 @@ async function newPage(n: number, width = 1360) {
       )
         errors.push('Editable pending reply')
     }
-    const retry = retries.get(page)
-    if (retry && req.url().endsWith('/api/message')) {
+    if (req.url().endsWith('/api/message')) {
       const envelope = req.postDataJSON()
       const cmd = envelope.request ?? envelope
-      if (cmd.action === retry.action) {
+      const retry = retries.get(page)?.get(cmd.action)
+      if (retry) {
         retry.commands.push(cmd)
         retry.nonces.push(envelope.nonce)
         const attempt = retry.commands.length
@@ -178,7 +183,7 @@ async function newPage(n: number, width = 1360) {
           }
           return route.fulfill({ status: 200, contentType: 'application/json', body: '{' })
         }
-        retries.delete(page)
+        retries.get(page)!.delete(cmd.action)
       }
     }
     return route.continue()
@@ -192,6 +197,17 @@ async function checkPrevious(page: Page, action: string) {
   assert.equal(await button(page, action).count(), 0)
   await click(page, '回到最新版')
   assert.equal(await page.getByLabel('稿件版本').inputValue(), '2')
+}
+async function checkReplyDraft(page: Page) {
+  const reply = page.getByPlaceholder('逐項回覆…')
+  await reply.fill('切換後繼續撰寫')
+  await click(page, '已結案')
+  assert.equal(await reply.count(), 0)
+  await click(page, '全部')
+  assert.equal(await reply.inputValue(), '切換後繼續撰寫')
+  await checkPrevious(page, '回覆')
+  assert.equal(await reply.inputValue(), '切換後繼續撰寫')
+  await reply.clear()
 }
 async function signIn(page: Page, name: string) {
   await page.getByLabel('帳號').fill(name)
@@ -446,8 +462,9 @@ try {
   await click(editor, '核准譯名')
   await button(editor, '回復上一版').waitFor()
   await author.getByPlaceholder('逐項回覆…').fill('第二版補充')
-  await click(author, '回覆')
+  await writeWithFailedRead(author, '回覆', 'reply', '待修訂')
   await author.getByText(/必要 · 待確認/).waitFor()
+  assert.equal(await author.getByPlaceholder('逐項回覆…').inputValue(), '')
   await click(author, '繼續修訂')
   assert.equal(await author.getByLabel('文章標題').inputValue(), '驗證一棵 Merkle Tree')
   assert.equal(await credit.inputValue(), '合成插圖')
@@ -464,7 +481,8 @@ try {
   assert.match(await author.locator('.cm-content').innerText(), /leaf/)
   await editor.locator('.row').first().click()
   await author.getByLabel(/已檢查內文/).check()
-  await submitWithFailedRead(author, '送回修訂', 'revise', '已修訂')
+  await writeWithFailedRead(author, '送回修訂', 'revise', '已修訂')
+  await checkReplyDraft(author)
   await click(second, '更新進度')
   await click(second, '檢視以第 1 版為基礎的草稿')
   assert.equal(await second.getByLabel('文章標題').inputValue(), '另一頁的修訂')
@@ -485,6 +503,7 @@ try {
   await visible(editor, '審稿中')
   await click(reviewer, '更新')
   await reviewer.getByText(/必要 · 待確認/).waitFor()
+  await checkReplyDraft(reviewer)
   await click(reviewer, '定位引文')
   assert.equal(await reviewer.evaluate(() => window.getSelection()?.toString()), quote)
   await click(reviewer, '確認結案')
@@ -538,14 +557,22 @@ try {
   await author.getByLabel('同意本版授權').selectOption({ label: '本人擁有權利' })
   await author.getByLabel('動畫', { exact: true }).check()
   await author.getByLabel(/使用獨立發表金鑰/).check()
-  await author.getByLabel('發表金鑰備份密碼').fill(password)
+  await author.getByText('金鑰與撤回', { exact: true }).click()
+  const rotationField = author.getByLabel('新復原密碼')
+  const publicationField = author.getByLabel('發表金鑰備份密碼')
+  await rotationField.fill(password)
+  assert.equal(await publicationField.inputValue(), '')
+  await publicationField.fill(publicationPassword)
+  assert.equal(await rotationField.inputValue(), password)
   const consentRetry = loseReply(author, 'consent')
+  const downloads: string[] = []
+  author.on('download', (download) => downloads.push(download.suggestedFilename()))
   const publicationKey = author.waitForEvent('download')
   await click(author, '確認定稿與授權')
   assert.equal((await publicationKey).suggestedFilename(), 'publication-key.json')
   await visible(author, retryText)
-  await click(author, '確認定稿與授權')
-  await visible(author, '已授權')
+  await writeWithFailedRead(author, '確認定稿與授權', 'consent', '已授權')
+  assert.deepEqual(downloads, ['publication-key.json'])
   assert.deepEqual(consentRetry.commands[0], consentRetry.commands[1])
   assert.notEqual(consentRetry.nonces[0], consentRetry.nonces[1])
   await click(editor, '更新')
@@ -565,8 +592,7 @@ try {
     await wait(250)
   }
   await click(author, '更新進度')
-  await click(author, '確認合成地址')
-  await visible(author, '更換合成地址')
+  await writeWithFailedRead(author, '確認合成地址', 'recipient', '更換合成地址')
   await click(editor, '更新')
   await visible(editor, '已出刊')
   await editor.getByText('模擬稿費 v2', { exact: true }).click()
@@ -745,7 +771,7 @@ try {
   // The parked draft still has its own key and credit. Open it in two
   // author tabs, then make prior publication mandatory while one tab is stale.
   await second.getByLabel(/已檢查內文/).check()
-  await submitWithFailedRead(second, '送出投稿', 'submit', '待分派')
+  await writeWithFailedRead(second, '送出投稿', 'submit', '待分派')
   await button(second, '另寫新稿').waitFor()
   assert.equal(await button(second, '回到未送出的新稿').count(), 0)
   await click(editor, '稿件清單')

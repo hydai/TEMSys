@@ -33,6 +33,7 @@ import {
   Shell,
   post,
   useTask,
+  useReplyDrafts,
   useWrites,
   readCommand,
   Status,
@@ -441,6 +442,7 @@ function Desk() {
   const [token, auth] = useState(() => sessionStorage.getItem('tem.staff') ?? '')
   const { task, alert, busy, setNotice } = useTask(clear)
   const { write, clearWrites } = useWrites()
+  const replies = useReplyDrafts(row?.id)
   function clear() {
     clearWrites()
     sessionStorage.removeItem('tem.staff')
@@ -699,6 +701,7 @@ function Desk() {
         <Reading
           key={row.id + row.revision.seq}
           r={row}
+          replies={replies}
           terms={db.terms}
           busy={busy}
           staff={db.staff}

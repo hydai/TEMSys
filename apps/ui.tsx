@@ -404,10 +404,26 @@ const RevisionDiff = memo(function RevisionDiff({ prior, rev }: { prior: Revisio
     </>
   )
 })
+// Keep unsent replies with the active paper while the discussion view is
+// filtered, showing history, or temporarily replaced by a receipt.
+export function useReplyDrafts(paper?: string) {
+  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  useLayoutEffect(() => setDrafts({}), [paper])
+  function set(thread: string, text: string) {
+    setDrafts((current) => {
+      const next = { ...current }
+      if (text) next[thread] = text
+      else delete next[thread]
+      return next
+    })
+  }
+  return { drafts, set }
+}
 export function Reading({
   r,
   staff,
   run,
+  replies,
   terms,
   busy,
   extra,
@@ -416,6 +432,7 @@ export function Reading({
   staff?: Staff
   busy: boolean
   run: Run
+  replies: ReturnType<typeof useReplyDrafts>
   terms: Term[]
   extra?: ReactNode
 }) {
@@ -616,13 +633,19 @@ export function Reading({
                   <form
                     onSubmit={(e) => {
                       e.preventDefault()
-                      const f = e.currentTarget
-                      run('reply', { body: new FormData(f).get('body'), thread: t.id }).then((success) => {
-                        if (success) f.reset()
+                      run('reply', { body: replies.drafts[t.id], thread: t.id }).then((success) => {
+                        if (success) replies.set(t.id, '')
                       })
                     }}
                   >
-                    <input disabled={busy} name="body" required placeholder="逐項回覆…" />
+                    <input
+                      disabled={busy}
+                      name="body"
+                      required
+                      placeholder="逐項回覆…"
+                      value={replies.drafts[t.id] ?? ''}
+                      onChange={(e) => replies.set(t.id, e.target.value)}
+                    />
                     <button disabled={busy}>回覆</button>
                   </form>
                 )}

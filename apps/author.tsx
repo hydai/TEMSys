@@ -50,6 +50,7 @@ import {
   readCommand,
   Status,
   useTask,
+  useReplyDrafts,
   useWrites,
   UnconfirmedWrite,
   type Run,
@@ -143,7 +144,8 @@ function Author() {
     [activeKit, store] = useState<Kit | null>(null),
     [newKit, saveKit] = useState<Kit | null>(null),
     [restorePassword, unlock] = useState(''),
-    [pass, secret] = useState(''),
+    [recoveryPassword, setRecoveryPassword] = useState(''),
+    [publicationPassword, setPublicationPassword] = useState(''),
     [invite, code] = useState(''),
     [rights, choose] = useState(''),
     [permissions, permit] = useState<Medium[]>([])
@@ -152,6 +154,7 @@ function Author() {
     [ready, confirm] = useState(false)
   const kit = row ? activeKit : newKit
   const { write } = useWrites()
+  const replies = useReplyDrafts(row?.id)
   const { task, busy, alert, setNotice } = useTask()
   const file = useRef<HTMLInputElement>(null)
   const editor = useRef<import('@uiw/react-codemirror').ReactCodeMirrorRef>(null)
@@ -188,7 +191,8 @@ function Author() {
     permit([])
     sign(false)
     unlock('')
-    secret('')
+    setRecoveryPassword('')
+    setPublicationPassword('')
   }
   const run: Run = (action, data) =>
     task(async () => {
@@ -207,7 +211,7 @@ function Author() {
         (request) => send(kit, request),
         action === 'recipient' ? async () => ({ address: 'wallet:' + randomID() }) : undefined,
       )
-      await refresh(kit)
+      await readReceipt({ kit, message: '操作已完成' })
     })
   function insert(value: string) {
     const view = editor.current?.view
@@ -221,9 +225,9 @@ function Author() {
     } else update({ markdown: draft.markdown + value })
   }
   const backup = async (k: Kit) => {
-    download('tem-' + k.id.slice(0, 8) + '.json', await encrypt(k, pass))
+    download('tem-' + k.id.slice(0, 8) + '.json', await encrypt(k, recoveryPassword))
     saveKit(k)
-    secret('')
+    setRecoveryPassword('')
     confirm(false)
   }
   const rotation = useRef<{ base: string; k: Kit } | null>(null)
@@ -231,7 +235,13 @@ function Author() {
     try {
       await refresh(accepted.kit)
     } catch {
-      throw Error('暫時無法讀取進度，請稍後重試。')
+      // The write is complete. Keep its read target and retire the stale
+      // controls without treating an acknowledged reply as unsent.
+      acknowledge(accepted)
+      setRecoveryPassword('')
+      setPublicationPassword('')
+      setNotice('暫時無法讀取進度，請稍後重試。')
+      return
     }
     if (accepted.rotation) rotation.current = null
     setNotice(accepted.message)
@@ -290,7 +300,8 @@ function Author() {
             toggle(null)
             open(false)
             unlock('')
-            secret('')
+            setRecoveryPassword('')
+            setPublicationPassword('')
             attested(false)
             modeSet('撰寫')
           }}
@@ -338,7 +349,7 @@ function Author() {
           {receipt.rotation ? (
             <p>重新讀取會使用新金鑰。請保留新復原包與密碼，核對成功前請勿再次輪替。</p>
           ) : (
-            <p>稿件已送達，無須再次送出。可在本頁重讀進度，或稍後用復原包取回稿件。</p>
+            <p>操作已確認，無須再次送出。可在本頁重讀進度，或稍後用復原包取回稿件。</p>
           )}
           <button className="primary" disabled={busy} onClick={() => task(() => readReceipt(receipt))}>
             <RefreshCw /> 重新讀取進度
@@ -370,6 +381,7 @@ function Author() {
         <Reading
           key={row.id + row.revision.seq}
           r={row}
+          replies={replies}
           terms={terms}
           busy={busy}
           run={run}
@@ -441,12 +453,23 @@ function Author() {
                     ))}
                   </div>
                   <label className="tick">
-                    <input type="checkbox" checked={signed} onChange={(e) => sign(e.target.checked)} />{' '}
+                    <input
+                      type="checkbox"
+                      checked={signed}
+                      onChange={(e) => {
+                        sign(e.target.checked)
+                        if (!e.target.checked) setPublicationPassword('')
+                      }}
+                    />{' '}
                     使用獨立發表金鑰簽章並另存密鑰
                   </label>
                   {signed && (
                     <Field label="發表金鑰備份密碼">
-                      <input type="password" value={pass} onChange={(e) => secret(e.target.value)} />
+                      <input
+                        type="password"
+                        value={publicationPassword}
+                        onChange={(e) => setPublicationPassword(e.target.value)}
+                      />
                     </Field>
                   )}
                   <button
@@ -473,12 +496,12 @@ function Author() {
                                   k,
                                   releaseMessage(row.article, row.revision, 'author'),
                                 )
-                                download('publication-key.json', await encrypt(k, pass))
+                                download('publication-key.json', await encrypt(k, publicationPassword))
                                 return { signature: proof }
                               }
                             : undefined,
                         )
-                        await refresh(kit)
+                        await readReceipt({ kit, message: '定稿與授權已確認' })
                       })
                     }
                   >
@@ -517,8 +540,8 @@ function Author() {
                   <input
                     disabled={busy}
                     type="password"
-                    value={pass}
-                    onChange={(e) => secret(e.target.value)}
+                    value={recoveryPassword}
+                    onChange={(e) => setRecoveryPassword(e.target.value)}
                   />
                 </Field>
                 <button
@@ -526,7 +549,7 @@ function Author() {
                     task(async () => {
                       const base = kit.key + '/' + row.version
                       const k = rotation.current?.base === base ? rotation.current.k : await createKit(row.id)
-                      const box = await encrypt(k, pass)
+                      const box = await encrypt(k, recoveryPassword)
                       download('tem-next-' + k.id.slice(0, 8) + '.json', box)
                       if (!window.confirm('已妥善保存新復原包？確認輪替後舊包將會失效。')) return
                       rotation.current = { base, k }
@@ -544,7 +567,7 @@ function Author() {
                         // Keep both kits until a signed read establishes which one is active.
                         accepted.rotation = 'pending'
                       }
-                      secret('')
+                      setRecoveryPassword('')
                       acknowledge(accepted)
                       await readReceipt(accepted)
                     })
@@ -843,8 +866,8 @@ function Author() {
                         type="password"
                         autoComplete="new-password"
                         placeholder="至少 12 個字元"
-                        value={pass}
-                        onChange={(e) => secret(e.target.value)}
+                        value={recoveryPassword}
+                        onChange={(e) => setRecoveryPassword(e.target.value)}
                       />
                     </Field>
                     <button className="wide" onClick={() => task(async () => backup(await createKit()))}>
