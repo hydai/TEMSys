@@ -1,4 +1,4 @@
-import { useState, useRef, useMemo, useLayoutEffect, type ReactNode } from 'react'
+import { memo, useState, useRef, useMemo, useLayoutEffect, type ReactNode } from 'react'
 import { diffLines } from 'diff'
 import { ArrowUpRight, MessageSquare, X, Archive, GitCompareArrows } from 'lucide-react'
 import {
@@ -7,6 +7,7 @@ import {
   type Term,
   type Staff,
   type Row,
+  type Revision,
   type Anchor,
   statuses,
   eligibility,
@@ -340,6 +341,55 @@ function highlightQuote(root: Element | null, a: Anchor) {
     offset = next
   }
 }
+// Discussion edits do not change either revision, so keep the comparison
+// mounted without redoing the line diff or rebuilding its DOM on each key.
+const RevisionDiff = memo(function RevisionDiff({ prior, rev }: { prior: Revision; rev: Revision }) {
+  const display = (v: Draft) =>
+    v.title +
+    '\n' +
+    v.byline +
+    ' · ' +
+    v.language +
+    ' · ' +
+    v.tags.join('、') +
+    '\n' +
+    v.markdown +
+    '\n' +
+    v.assets.map((a) => a.name + ' / ' + a.credit + ' / ' + a.rights).join('\n')
+  const before = display(prior)
+  const after = display(rev)
+  const delta = diffLines(before, after, { timeout: 60, maxEditLength: 512 })
+  return (
+    <>
+      {delta ? (
+        <pre className="delta">
+          {delta.map((p, i) => (
+            <span key={i} className={p.added ? 'add' : p.removed ? 'del' : ''}>
+              {p.value}
+            </span>
+          ))}
+        </pre>
+      ) : (
+        <>
+          <p>差異較大，已停止逐行比對。可展開兩版原文核對。</p>
+          <details>
+            <summary>第 {prior.seq} 版原文</summary>
+            <pre className="delta">{before}</pre>
+          </details>
+          <details>
+            <summary>第 {rev.seq} 版原文</summary>
+            <pre className="delta">{after}</pre>
+          </details>
+        </>
+      )}
+      {rev.assets
+        .filter((a) => !prior.assets.some((b) => a.data === b.data && a.name === b.name))
+        .map((a) => (
+          <p key={a.name}>新增或更新圖片 · {a.name}</p>
+        ))}
+    </>
+  )
+})
 export function Reading({
   r,
   staff,
@@ -369,18 +419,6 @@ export function Reading({
   const current = rev.seq === r.revision.seq
   const reviewing = current && ['InReview', 'ChangesRequested', 'Revised'].includes(r.status)
   const d = r.revision
-  const display = (v: Draft) =>
-    v.title +
-    '\n' +
-    v.byline +
-    ' · ' +
-    v.language +
-    ' · ' +
-    v.tags.join('、') +
-    '\n' +
-    v.markdown +
-    '\n' +
-    v.assets.map((a) => a.name + ' / ' + a.credit + ' / ' + a.rights).join('\n')
   return (
     <div className="columns">
       <section className="paper">
@@ -423,20 +461,7 @@ export function Reading({
           {mode === '閱讀' ? (
             <Preview draft={rev} selection={staff && current && !busy ? setAnchor : undefined} />
           ) : mode === '差異' && prior ? (
-            <>
-              <pre className="delta">
-                {diffLines(display(prior), display(rev)).map((p, i) => (
-                  <span key={i} className={p.added ? 'add' : p.removed ? 'del' : ''}>
-                    {p.value}
-                  </span>
-                ))}
-              </pre>
-              {rev.assets
-                .filter((a) => !prior.assets.some((b) => a.data === b.data && a.name === b.name))
-                .map((a) => (
-                  <p key={a.name}>新增或更新圖片 · {a.name}</p>
-                ))}
-            </>
+            <RevisionDiff prior={prior} rev={rev} />
           ) : (
             <pre className="delta">{rev.markdown}</pre>
           )}

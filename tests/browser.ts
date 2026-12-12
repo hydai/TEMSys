@@ -464,6 +464,26 @@ try {
   await checkPrevious(reviewer, '同意本版出刊')
   await click(reviewer, '同意本版出刊')
   await reviewer.getByText(/1 位已同意/).waitFor()
+  await click(reviewer, '差異')
+  await reviewer.locator('.delta .add').first().waitFor()
+  // Substitute two maximally sized Markdown strings in this tab's preview only.
+  await reviewer.route(
+    '**/api/message',
+    async (route) => {
+      const response = await route.fetch()
+      const row = await response.json()
+      row.history.at(-1).markdown = 'a\n'.repeat(60000)
+      row.revision.markdown = 'b\n'.repeat(60000)
+      await route.fulfill({ json: row })
+    },
+    { times: 1 },
+  )
+  await click(reviewer, '更新')
+  await visible(reviewer, '差異較大，已停止逐行比對。可展開兩版原文核對。')
+  assert.ok((await reviewer.locator('.delta').first().textContent())?.includes('a\n'.repeat(60000)))
+  assert.ok((await reviewer.locator('.delta').last().textContent())?.includes('b\n'.repeat(60000)))
+  await reviewer.getByLabel('審稿意見').pressSequentially('仍可輸入意見')
+  assert.equal(await reviewer.getByLabel('審稿意見').inputValue(), '仍可輸入意見')
   await click(editor, '更新')
   await editor.screenshot({ path: screens + '/editor.png', fullPage: true })
   await checkPrevious(editor, '核准定稿')
