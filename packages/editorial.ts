@@ -572,6 +572,13 @@ function execute(db: Store, a: Actor, b: Action): unknown {
       if (r.releases.length) cancelCorrection(r)
       else r.status = 'Withdrawn'
       r.scheduled = 0
+      // Cancel the old review before queuing the withdrawal. A withdrawn
+      // correction returns to Published, with its site and mirror jobs intact.
+      db.run(
+        `UPDATE outbox SET state='cancelled' WHERE id=? AND dest IN (SELECT name FROM staff)
+         AND state IN ('pending','running','failed')`,
+        r.id,
+      )
       msg = '已撤回'
       break
     case 'consent': {
@@ -689,7 +696,7 @@ function execute(db: Store, a: Actor, b: Action): unknown {
       ensure(!v.claim || v.levels.length >= 2, '評級不足', 422)
       ensure(r.fixtureRecipient, '作者尚未確認本篇合成地址', 409)
       const result = simulate(r.royaltyTitle, v.route, v.levels, v.claim, r.fixtureRecipient)
-      db.record('editor', r.id, 'simulate', result.status)
+      db.record(actorName(a), r.id, 'simulate', result.status)
       return result
     }
     case 'revokeMedia': {

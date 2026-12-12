@@ -649,13 +649,14 @@ export function work(db: Store, limit = 50) {
         try {
           const complete = () => {
             const state = deliver(db, job)
-            db.run('UPDATE outbox SET state=? WHERE k=?', state, job.k)
+            // Withdrawal may have cancelled a claimed reminder before this transaction.
+            db.run("UPDATE outbox SET state=? WHERE k=? AND state='running'", state, job.k)
           }
           if (['publish', 'retract', 'site', 'mirror'].includes(job.dest)) complete()
           else db.tx(complete)
         } catch (e) {
           db.run(
-            'UPDATE outbox SET state=?,tries=tries+1,due=? WHERE k=?',
+            "UPDATE outbox SET state=?,tries=tries+1,due=? WHERE k=? AND state='running'",
             job.tries >= 4 ? 'failed' : 'pending',
             db.clock() + 1000 * 2 ** job.tries,
             job.k,

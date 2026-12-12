@@ -570,6 +570,15 @@ test('two blind credits, scheduled publication, independent prior work, and sepa
       .status,
     '模擬可領',
   )
+  run('keeper', 'transfer', { to: 'other' })
+  run('other', 'simulation', simulation)
+  assert.equal(
+    db.one<{ actor: string }>(
+      "SELECT actor FROM audit WHERE action='simulate' AND id=? ORDER BY seq DESC LIMIT 1",
+      id,
+    )?.actor,
+    'other',
+  )
   const { editions, batch } = inspect(here(db), new Set([db.get('public')!]))
   assert.equal(editions.length, 2)
   for (const [i, leaf] of batch!.leaves.entries()) assert.ok(included(leaf, i, batch!, batch!.paths[i]))
@@ -616,6 +625,11 @@ test('author ending a correction cannot replace the published text or restore ca
   assert.equal(row().status, 'Published')
   assert.deepEqual(row().revision, original)
   assert.equal(row().discarded?.length, 1)
+  work(db)
+  assert.equal(
+    db.one<{ state: string }>("SELECT state FROM outbox WHERE message='請提供更正版本'")?.state,
+    'cancelled',
+  )
   assert.throws(() => run('editor', 'adapt', { kind: '動畫' }))
 })
 test('unapproved files block publication, expired leases recover and retries cannot duplicate a release', async (t) => {
@@ -1104,4 +1118,23 @@ test('mirror refuses untrusted reader contents even with an intact signed catalo
     assert.equal(readFileSync(join(dir, 'mirror', 'LATEST'), 'utf8'), original)
     buildSite(db)
   }
+})
+
+test('withdrawal cancels queued review tasks but still reaches all assigned staff', async (t) => {
+  const { db, submit, assign, run, users, author } = await fixture(t)
+  submit()
+  assign()
+  run('referee', 'comment', { internal: false, required: true, body: '請補充', anchor: null })
+  run('editor', 'return')
+  db.run("UPDATE outbox SET state='running',until_at=? WHERE message='已安排審稿'", db.clock() + 5000)
+  run(author, 'withdraw')
+  work(db)
+  for (const name of ['editor', 'referee']) {
+    const notices = overview(db, db.session(users[name])).notifications
+    assert.deepEqual(
+      notices.map((n) => n.message),
+      ['已撤回'],
+    )
+  }
+  assert.equal(db.all("SELECT * FROM outbox WHERE state<>'cancelled' AND message<>'已撤回'").length, 0)
 })
