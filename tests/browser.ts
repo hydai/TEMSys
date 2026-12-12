@@ -184,7 +184,7 @@ try {
   await click(author, '撰寫新版')
   await author.getByLabel('文章標題').fill('驗證一棵 Merkle Tree')
   await author.locator('.cm-content').press('Control+Home')
-  await author.keyboard.insertText('🌲 新的摘要。\n\n')
+  await author.keyboard.insertText('🌲 新的摘要。\n\n![圖例](assets/image-1.png)\n\n')
   await author.locator('input[accept*="image/jpeg"]').setInputFiles({
     name: 'editor.png',
     mimeType: 'image/png',
@@ -192,6 +192,21 @@ try {
   })
   const credit = author.getByLabel('image-1.png 來源及表彰')
   await credit.fill('合成插圖')
+  await click(author, '預覽')
+  const images = author.locator('.prose img')
+  await images.nth(1).waitFor()
+  const urls = await images.evaluateAll(async (list) =>
+    Promise.all(
+      list.map(async (item) => {
+        const img = item as HTMLImageElement
+        await img.decode()
+        return img.src
+      }),
+    ),
+  )
+  assert.match(urls[0], /^blob:/)
+  assert.equal(urls[0], urls[1])
+  await click(author, '撰寫')
   await click(author, '回到審稿進度')
   let messages = 0
   author.on('request', (req) => {

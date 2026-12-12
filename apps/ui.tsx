@@ -1,4 +1,4 @@
-import { useState, useRef, useMemo, type ReactNode } from 'react'
+import { useState, useRef, useMemo, useLayoutEffect, type ReactNode } from 'react'
 import { diffLines } from 'diff'
 import { ArrowUpRight, MessageSquare, X, Archive, GitCompareArrows } from 'lucide-react'
 import {
@@ -141,9 +141,31 @@ export function Status({ r }: { r: Row }) {
   )
 }
 export function Preview({ draft, selection }: { draft: Draft; selection?: (a: Anchor | null) => void }) {
-  const out = useMemo(() => render(draft), [draft])
+  const markup = useMemo(() => ({ __html: render(draft).html }), [draft])
+  const body = useRef<HTMLDivElement>(null)
+  const urls = useRef(new Map<string, string>())
+  // Keep bytes out of the HTML. Reuse one object URL per attachment across
+  // references and Markdown edits, then release it with the attachment list.
+  useLayoutEffect(() => {
+    const active = urls.current
+    for (const asset of draft.assets) {
+      const bytes = Uint8Array.from(atob(asset.data), (ch) => ch.charCodeAt(0))
+      active.set(asset.name, URL.createObjectURL(new Blob([bytes], { type: 'image/png' })))
+    }
+    return () => {
+      for (const url of active.values()) URL.revokeObjectURL(url)
+      active.clear()
+    }
+  }, [draft.assets])
+  useLayoutEffect(() => {
+    for (const img of body.current!.querySelectorAll<HTMLImageElement>('img[data-asset]')) {
+      const url = urls.current.get(img.dataset.asset!)
+      if (url) img.src = url
+    }
+  }, [markup, draft.assets])
   return (
     <div
+      ref={body}
       className="prose"
       onMouseUp={(e) => {
         const current = window.getSelection()
@@ -169,7 +191,7 @@ export function Preview({ draft, selection }: { draft: Draft; selection?: (a: An
             .join(''),
         })
       }}
-      dangerouslySetInnerHTML={{ __html: out.html }}
+      dangerouslySetInnerHTML={markup}
     />
   )
 }

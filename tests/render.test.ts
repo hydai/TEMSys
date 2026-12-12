@@ -59,3 +59,31 @@ test('standalone code blocks have distinct, searchable anchors including highlig
     assert.equal(html.split('id="' + indexed[i].anchor + '"').length, 2)
   }
 })
+
+test('repeated image references use lightweight placeholders until a browser mounts the preview', () => {
+  const data = 'a'.repeat(64000)
+  const d = {
+    ...draft('![示意圖](assets/image-1.png)\n\n'.repeat(80)),
+    assets: [{ name: 'image-1.png', credit: '自製', rights: 'CC0' as const, data }],
+  }
+  const out = render(d)
+  assert.equal(out.unused, false)
+  assert.equal(out.missing, false)
+  assert.ok(out.html.length < 16000)
+  assert.ok(!out.html.includes(data))
+  assert.equal(out.html.match(/data-asset="image-1.png"/g)?.length, 80)
+  assert.equal(render(d, '../').html.match(/src="\.\.\/assets\/image-1.png"/g)?.length, 80)
+})
+
+test('display equations have stable standalone search and citation targets', () => {
+  const d = draft('前言\n\n$$\n\\text{OnlyInMath} = z^2\n$$\n\n$$\n\\alpha + 1\n$$')
+  const out = render(d)
+  const parts = passages(out.html)
+  assert.equal(parts.length, 3)
+  assert.match(parts[1].text, /OnlyInMath/)
+  assert.deepEqual(
+    parts.map((p) => p.anchor),
+    ['passage-1', 'passage-2', 'passage-3'],
+  )
+  assert.deepEqual(passages(render(d, '../').html), parts)
+})

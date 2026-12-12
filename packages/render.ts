@@ -62,13 +62,10 @@ md.renderer.rules.image = (tokens, i, _o, ctx) => {
     return '<em>圖片必須附在本稿並有替代文字</em>'
   }
   env.images.add(asset.name)
-  return (
-    '<img alt="' +
-    escape(t.content) +
-    '" src="' +
-    (env.publicPath ? env.publicPath + src : 'data:image/png;base64,' + asset.data) +
-    '">'
-  )
+  const source = env.publicPath
+    ? 'src="' + escape(env.publicPath + src) + '"'
+    : 'data-asset="' + escape(asset.name) + '"'
+  return '<img alt="' + escape(t.content) + '" ' + source + '>'
 }
 md.renderer.rules.link_open = (tokens, i, _o, ctx) => {
   const env = ctx as Env
@@ -79,6 +76,7 @@ md.renderer.rules.link_open = (tokens, i, _o, ctx) => {
     ? '<a rel="noreferrer noopener" href="' + escape(url) + '">'
     : '<a title="' + escape(url) + '">'
 }
+const wrappedBlocks = ['fence', 'code_block', 'math_block']
 // Assign anchors in the parse pipeline so md.render runs KaTeX's per-document cleanup.
 md.core.ruler.push('tem_passages', ({ tokens }) => {
   let passage = 0
@@ -86,11 +84,11 @@ md.core.ruler.push('tem_passages', ({ tokens }) => {
     if (t.hidden) continue
     if (['paragraph_open', 'heading_open', 'list_item_open', 'table_open'].includes(t.type))
       t.attrSet('id', 'passage-' + ++passage)
-    if (t.type === 'fence' || t.type === 'code_block') t.meta = { ...t.meta, passage: 'passage-' + ++passage }
+    if (wrappedBlocks.includes(t.type)) t.meta = { ...t.meta, passage: 'passage-' + ++passage }
   }
 })
-// A highlighter returning its own <pre> bypasses MarkdownIt's token attributes.
-for (const type of ['fence', 'code_block']) {
+// Highlighting and display math supply their own markup, bypassing token attributes.
+for (const type of wrappedBlocks) {
   const block = md.renderer.rules[type]!
   md.renderer.rules[type] = (tokens, i, options, env, renderer) =>
     '<div id="' + tokens[i].meta!.passage + '">' + block(tokens, i, options, env, renderer) + '</div>'
