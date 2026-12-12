@@ -589,7 +589,7 @@ export function Reading({
                 )}
                 {reviewing && staff?.role === 'reviewer' && (
                   <button
-                    disabled={busy}
+                    disabled={busy || (t.required && t.state === 'open')}
                     onClick={() => run(t.state === 'resolved' ? 'reopen' : 'resolve', { thread: t.id })}
                   >
                     {t.state === 'resolved' ? '重新開啟' : '確認結案'}

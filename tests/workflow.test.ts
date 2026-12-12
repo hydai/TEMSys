@@ -210,6 +210,65 @@ test('scope, challenge expiry, tamper, replays, quota, recovery, lock and staff 
   assert.throws(() => db.session(users.newbie))
   assert.throws(() => run('editor', 'accept'))
 })
+test('an editor can remove the last reviewer without disabling the account or retaining votes', async (t) => {
+  const { db, row, run, users, ready, id } = await fixture(t)
+  ready()
+  const remove = { reviewers: ['referee'] }
+  assert.throws(() => run('other', 'unassign', remove))
+  assert.throws(() => run('referee', 'unassign', remove))
+  run('editor', 'unassign', remove)
+  assert.equal(row().status, 'InReview')
+  assert.equal(row().scheduled, 0)
+  assert.equal(row().consent, undefined)
+  assert.deepEqual(row().reviewers, [])
+  assert.deepEqual(row().votes, [])
+  assert.throws(() => run('referee', 'read'), /找不到稿件/)
+  assert.throws(() => run('referee', 'vote'), /找不到稿件/)
+  assert.throws(() => run('editor', 'accept'), /獨立審查/)
+  assert.throws(() => run('editor', 'unassign', remove))
+  assert.equal(overview(db, db.session(users.referee)).rows.length, 0)
+  assert.ok(db.one("SELECT 1 FROM audit WHERE id=? AND actor='editor' AND action='unassign'", id))
+  assert.match(row().inbox[0].message, /取消核准/)
+  run('editor', 'assign', { reviewers: ['referee', 'newbie'] })
+  run('referee', 'vote')
+  run('newbie', 'vote')
+  run('editor', 'unassign', remove)
+  assert.deepEqual(row().votes, ['newbie'])
+  run('editor', 'unassign', { reviewers: ['newbie'] })
+  assert.throws(() => run('editor', 'accept'), /獨立審查/)
+  run('editor', 'assign', remove)
+  assert.throws(() => run('editor', 'accept'), /獨立審查/)
+  run('referee', 'vote')
+  run('editor', 'accept')
+})
+
+test('required feedback needs a new author answer before each resolution', async (t) => {
+  const { row, run, submit, assign, author, draft } = await fixture(t)
+  submit()
+  assign()
+  const comment = { body: '請說明', required: true, internal: false, anchor: null }
+  run('referee', 'comment', comment)
+  const thread = row().threads[0].id
+  run('editor', 'return')
+  assert.throws(() => run('referee', 'resolve', { thread }), /作者回覆/)
+  assert.throws(() => run(author, 'revise', { seq: 1, draft }), /逐項回覆/)
+  run(author, 'reply', { thread, body: '第一次回答' })
+  run('referee', 'resolve', { thread })
+  run('referee', 'reopen', { thread })
+  assert.throws(() => run('referee', 'resolve', { thread }), /作者回覆/)
+  run(author, 'reply', { thread, body: '第二次回答' })
+  run('referee', 'resolve', { thread })
+  for (const internal of [true, false]) {
+    run('referee', 'comment', { ...comment, internal, required: false })
+    run('referee', 'resolve', { thread: row().threads.at(-1)!.id })
+  }
+  run(author, 'revise', { seq: 1, draft })
+  assert.deepEqual(
+    row().threads[0].messages.map((m) => m.who),
+    ['referee', 'author', 'author'],
+  )
+})
+
 test('technical review, internal discussions, delayed reminders and stale writer', async (t) => {
   const { db, row, run, draft, author, action, envelope, submit, assign, tick, users } = await fixture(t)
   submit()
@@ -621,8 +680,17 @@ test('two blind credits, scheduled publication, independent prior work, and sepa
   assert.equal(db.all('SELECT * FROM spent').length, 2)
 })
 test('author ending a correction cannot replace the published text or restore cancelled media', async (t) => {
-  const { db, ready, row, run, draft, author } = await fixture(t)
-  ready()
+  const { db, submit, assign, approve, schedule, row, run, draft, author, tick } = await fixture(t)
+  submit()
+  assign()
+  approve()
+  run(author, 'consent', {
+    policy,
+    root: row().revision.root,
+    rights: '本人擁有權利',
+    permissions: ['動畫', '音訊'],
+  })
+  schedule()
   work(db)
   const original = row().revision
   run('editor', 'adapt', { kind: '動畫' })
@@ -636,7 +704,14 @@ test('author ending a correction cannot replace the published text or restore ca
   assert.match(output.content, /@keyframes/)
   assert.match(output.content, /CC BY-SA 4.0/)
   assert.doesNotMatch(output.content, /PRIVATE_MARKER/)
+  const grant = row().releases[0].consent
+  tick(hour)
+  const revoked = { kind: '動畫', at: db.clock() }
   run(author, 'revokeMedia', { kind: '動畫' })
+  assert.deepEqual(row().releases[0].consent, grant)
+  assert.deepEqual(row().releases[0].revocations, [revoked])
+  assert.deepEqual(row().consent?.permissions, ['音訊'])
+  assert.throws(() => run(author, 'revokeMedia', { kind: '動畫' }))
   assert.throws(() => run('editor', 'exportMedia', job))
   run('editor', 'correct', { summary: '請更正' })
   run(author, 'reply', { thread: row().threads.at(-1)!.id, body: '新稿' })
@@ -651,6 +726,14 @@ test('author ending a correction cannot replace the published text or restore ca
     'cancelled',
   )
   assert.throws(() => run('editor', 'adapt', { kind: '動畫' }))
+  assert.deepEqual(row().releases[0].consent, grant)
+  assert.deepEqual(row().releases[0].revocations, [revoked])
+  assert.deepEqual(row().consent?.permissions, ['音訊'])
+  run('editor', 'adapt', { kind: '音訊' })
+  tick(hour)
+  run(author, 'revokeMedia', { kind: '音訊' })
+  assert.deepEqual(row().releases[0].revocations, [revoked, { kind: '音訊', at: db.clock() }])
+  assert.deepEqual(row().releases[0].consent, grant)
 })
 test('unapproved files block publication, expired leases recover and retries cannot duplicate a release', async (t) => {
   const { db, ready, run, tick, row } = await fixture(t)

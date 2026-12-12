@@ -186,7 +186,12 @@ function Decisions({ db, r, run, result }: { db: Dashboard; r: Row; run: Run; re
   const editor = db.staff.role === 'editor'
   const open = r.threads.filter((t) => t.required && t.state !== 'resolved')
   const eligible = eligibility(r.revision) === '可模擬評級'
-  const reviewersAvailable = db.people.filter((p) => p.role === 'reviewer' && p.active)
+  const canAssign = ['Submitted', 'Delayed', 'Revised', 'InReview', 'ChangesRequested'].includes(s)
+  const reviewersAvailable = db.people.filter(
+    (p) => p.role === 'reviewer' && p.active && (canAssign || r.reviewers.includes(p.name)),
+  )
+  const removed = r.reviewers.filter((name) => !reviewers.includes(name))
+  const removing = !canAssign || (!reviewers.length && removed.length > 0)
   return (
     <section className="card decisions">
       <h2>
@@ -205,30 +210,36 @@ function Decisions({ db, r, run, result }: { db: Dashboard; r: Row; run: Run; re
           同意本版出刊
         </button>
       )}
-      {editor && ['Submitted', 'Delayed', 'Revised', 'InReview', 'ChangesRequested'].includes(s) && (
+      {editor && s !== 'Publishing' && (canAssign || r.reviewers.length > 0) && (
+        <details open={canAssign && (s !== 'InReview' || !r.reviewers.length)}>
+          <summary>{canAssign ? '指派與移除審稿人' : '移除審稿人'}</summary>
+          {s === 'InReview' && !r.reviewers.length && <p>尚未指派審稿人，無法核准定稿。</p>}
+          {['Accepted', 'Scheduled'].includes(s) && <p>撤銷指派也會取消核准與出刊安排。</p>}
+          {reviewersAvailable.map((t) => (
+            <label className="tick" key={t.name}>
+              <input
+                type="checkbox"
+                checked={reviewers.includes(t.name)}
+                onChange={(e) =>
+                  assign(e.target.checked ? [...reviewers, t.name] : reviewers.filter((n) => n !== t.name))
+                }
+              />{' '}
+              {t.name}
+            </label>
+          ))}
+          <button
+            className="wide"
+            disabled={removing ? !removed.length : !reviewers.length}
+            onClick={() =>
+              removing ? run('unassign', { reviewers: removed }) : run('assign', { reviewers })
+            }
+          >
+            {removing ? '撤銷指派' : s === 'Revised' ? '交回重審' : '確認指派'}
+          </button>
+        </details>
+      )}
+      {editor && canAssign && (
         <>
-          <details open={s !== 'InReview'}>
-            <summary>指派與移除審稿人</summary>
-            {reviewersAvailable.map((t) => (
-              <label className="tick" key={t.name}>
-                <input
-                  type="checkbox"
-                  checked={reviewers.includes(t.name)}
-                  onChange={(e) =>
-                    assign(e.target.checked ? [...reviewers, t.name] : reviewers.filter((n) => n !== t.name))
-                  }
-                />{' '}
-                {t.name}
-              </label>
-            ))}
-            <button
-              className="wide"
-              disabled={!reviewers.length}
-              onClick={() => run('assign', { reviewers })}
-            >
-              {s === 'Revised' ? '交回重審' : '確認指派'}
-            </button>
-          </details>
           {s === 'InReview' && (
             <>
               <button className="wide" onClick={() => run('return')}>

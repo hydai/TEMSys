@@ -120,6 +120,7 @@ export type Row = {
   discarded?: Revision[]
   releases: {
     consent?: Consent
+    revocations?: { kind: Medium; at: number }[]
     number: number
     root: string
     commit: string

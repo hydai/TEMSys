@@ -143,6 +143,12 @@ function relocateThreads(r: Row) {
     t.needsAnchor = !t.currentAnchor
   }
 }
+function restorePublishedConsent(r: Row) {
+  const { consent, revocations = [] } = r.releases.at(-1)!
+  r.consent = structuredClone(consent)
+  if (r.consent)
+    r.consent.permissions = r.consent.permissions.filter((kind) => !revocations.some((e) => e.kind === kind))
+}
 function cancelCorrection(r: Row) {
   const release = r.releases.at(-1)!
   const all = [...r.history, r.revision]
@@ -154,10 +160,27 @@ function cancelCorrection(r: Row) {
   r.discarded = [...(r.discarded ?? []), ...all.slice(index + 1)]
   for (const t of r.threads) if (t.seq >= release.seq) t.state = 'resolved'
   r.correction = release.summary
-  r.consent = structuredClone(release.consent)
+  restorePublishedConsent(r)
   r.scheduled = 0
   r.votes = []
   r.status = 'Published'
+}
+const cancelledApproval = '審稿權限異動，已取消核准與出刊安排，請重新審查'
+function replaceReviewers(db: Store, r: Row, next: string[]) {
+  const removed = r.reviewers.filter((name) => !next.includes(name))
+  r.reviewers = [...new Set(next)]
+  r.votes = r.votes.filter((name) => next.includes(name))
+  for (const name of removed)
+    db.run(
+      "UPDATE outbox SET state='cancelled' WHERE id=? AND dest=? AND state IN ('pending','running','failed')",
+      r.id,
+      name,
+    )
+  if (!removed.length || !['Scheduled', 'Accepted'].includes(r.status)) return false
+  r.status = 'InReview'
+  delete r.consent
+  r.scheduled = 0
+  return true
 }
 function create(db: Store, a: Writer, b: Action) {
   const { invite, draft } = z.strictObject({ invite: creditSchema, draft: draftSchema }).parse(b.data)
@@ -342,16 +365,16 @@ function execute(db: Store, a: Actor, b: Action): unknown {
         }
         if (!active || role !== 'reviewer')
           for (const r of db.papers().filter((r) => r.reviewers.includes(name))) {
-            r.reviewers = r.reviewers.filter((n) => n !== name)
-            r.votes = r.votes.filter((n) => n !== name)
+            const cancelled = replaceReviewers(
+              db,
+              r,
+              r.reviewers.filter((n) => n !== name),
+            )
             r.version++
             r.updated = db.clock()
-            if (['Scheduled', 'Accepted'].includes(r.status)) {
-              r.status = 'InReview'
-              delete r.consent
-              r.scheduled = 0
+            if (cancelled) {
               db.record(staff!.name, r.id, 'reviewerRevoked', r.status)
-              notify(db, r, '審稿權限異動，已取消核准與出刊安排，請重新審查')
+              notify(db, r, cancelledApproval)
             }
             db.save(r)
           }
@@ -432,11 +455,26 @@ function execute(db: Store, a: Actor, b: Action): unknown {
         '請選擇有效的獨立審稿人',
         422,
       )
-      r.reviewers = [...new Set(list)]
-      r.votes = r.votes.filter((n) => list.includes(n))
+      replaceReviewers(db, r, list)
       if (r.status !== 'ChangesRequested') r.status = 'InReview'
       r.responded = true
       msg = '已安排審稿'
+      break
+    }
+    case 'unassign': {
+      ensure(editor)
+      const removed = z.array(text(32)).min(1).max(10).parse(data.reviewers)
+      ensure(
+        removed.every((name) => r.reviewers.includes(name)),
+        conflict,
+        409,
+      )
+      const cancelled = replaceReviewers(
+        db,
+        r,
+        r.reviewers.filter((name) => !removed.includes(name)),
+      )
+      msg = cancelled ? cancelledApproval : '已撤銷審稿指派'
       break
     }
     case 'delay':
@@ -504,6 +542,8 @@ function execute(db: Store, a: Actor, b: Action): unknown {
         msg = internal ? '內部回覆' : author(a) ? '作者已回覆' : '審稿人已回覆'
       } else {
         ensure(reviewer)
+        if (action === 'resolve' && t.required)
+          ensure(t.state === 'answered', '必要意見須等作者回覆後才能結案', 409)
         t.state = action === 'resolve' ? 'resolved' : 'open'
         msg = action === 'resolve' ? '討論已結案' : '討論重新開啟'
       }
@@ -710,11 +750,19 @@ function execute(db: Store, a: Actor, b: Action): unknown {
       ensure(author(a))
       state('Published')
       const medium = z.enum(media).parse(data.kind)
-      ensure(r.consent)
-      r.consent.permissions = r.consent.permissions.filter((x) => x !== medium)
-      r.releases.at(-1)!.consent = structuredClone(r.consent)
+      const release = r.releases.at(-1)
+      ensure(
+        release?.consent?.root === r.revision.root && r.consent?.permissions.includes(medium),
+        '本版無此有效授權',
+        409,
+      )
+      // The original grant belongs to this edition. Only its effective
+      // permissions change, including when a later correction is cancelled.
+      const revocations = (release.revocations ??= [])
+      revocations.push({ kind: medium, at: now })
+      restorePublishedConsent(r)
       r.adaptations.filter((x) => x.kind === medium).forEach((x) => (x.state = 'cancelled'))
-      msg = '已停止官方改作'
+      msg = '已停止官方改作 · ' + medium
       break
     }
     case 'adapt':
