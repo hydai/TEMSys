@@ -49,6 +49,7 @@ import { inspect, list, trustMessage, authorHash } from '../packages/archive.ts'
 import { simulate, royaltyTitle, replay, type Event } from '../packages/royalty.ts'
 
 delete process.env.TEM_MIRROR
+delete process.env.TEM_REVIEWED_LEGACY_TIP
 
 type Pair = ReturnType<typeof keypair>
 async function fixture(t: test.TestContext) {
@@ -1088,6 +1089,11 @@ test('glossary-only releases and reversions update the advertised mirror', async
     const snapshot = inspect(target, new Set([db.get('public')!]))
     assert.equal(snapshot.glossary.length, op === 'termApproval' ? 1 : 0)
   }
+  const current = git(here(db), 'rev-parse', 'HEAD')
+  renameSync(here(db), join(tmp, 'latest'))
+  renameSync(join(tmp, 'termApproval'), here(db))
+  assert.throws(() => mirror(db), /詞典/)
+  assert.equal(readFileSync(join(dir, 'mirror', 'LATEST'), 'utf8'), current)
 })
 
 test('a failed publication cannot leave files in the next manuscript or block retries', async (t) => {
@@ -1135,7 +1141,17 @@ test('mirror refuses untrusted reader contents even with an intact signed catalo
     assert.throws(() => mirror(db), /閱讀器/)
     assert.deepEqual(readdirSync(join(dir, 'mirror')).sort(), [original + '.bundle', 'LATEST'].sort())
     assert.equal(readFileSync(join(dir, 'mirror', 'LATEST'), 'utf8'), original)
-    buildSite(db)
+    const unexpected = git(here(db), 'rev-parse', 'HEAD')
+    const repaired = buildSite(db)
+    assert.throws(() => mirror(db), /歷史/)
+    process.env.TEM_REVIEWED_LEGACY_TIP = unexpected
+    try {
+      assert.throws(() => mirror(db), /歷史/)
+    } finally {
+      delete process.env.TEM_REVIEWED_LEGACY_TIP
+    }
+    assert.ok(!existsSync(join(dir, 'mirror', repaired + '.bundle')))
+    assert.equal(readFileSync(join(dir, 'mirror', 'LATEST'), 'utf8'), original)
   }
 })
 
@@ -1156,4 +1172,19 @@ test('withdrawal cancels queued review tasks but still reaches all assigned staf
     )
   }
   assert.equal(db.all("SELECT * FROM outbox WHERE state<>'cancelled' AND message<>'已撤回'").length, 0)
+})
+
+test('only an independently pinned pre-ledger history can seed a legacy mirror', async (t) => {
+  const { db, ready } = await fixture(t)
+  const trusted = buildSite(db)
+  db.run("DELETE FROM settings WHERE k LIKE 'publication-parent/%'")
+  ready()
+  work(db)
+  assert.throws(() => mirror(db), /歷史/)
+  process.env.TEM_REVIEWED_LEGACY_TIP = trusted
+  try {
+    assert.equal(mirror(db), git(here(db), 'rev-parse', 'HEAD'))
+  } finally {
+    delete process.env.TEM_REVIEWED_LEGACY_TIP
+  }
 })

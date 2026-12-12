@@ -80,7 +80,11 @@ python3 -m http.server 4180 --bind 127.0.0.1
 
 在全新資料夾執行，建置器拒絕覆寫目的地。亦可解開原文庫直接執行 `node reader/rebuild.mjs`。可選的第三個參數為站點來源網址，供 RSS 及 sitemap 使用，預設 `https://example.invalid`。打包工具會重新驗證版本、檔案、授權、簽章及目前目錄，輸出 `batch.json` 供驗證收錄。完整 Git 歷史仍可能保存已撤稿內容。
 
-若只換回過期的 Git 鏡像，執行 `site`、`mirror` 或 `unquarantine` 會因發行或撤稿記錄不符而中止。保留最新的私有資料庫與處置紀錄，先復原相符的 Git 歷史。舊目錄若只有缺少 `authorHash`，可用 `npm run manage -- site` 依私有同意紀錄補齊，再執行 `npm run manage -- verify` 和 `npm run manage -- mirror`。還原舊版備份時，系統會在核對檢查點後於停機狀態進行相同的目錄升級。
+若只換回過期的 Git 鏡像，執行 `site`、`mirror` 或 `unquarantine` 會因發行或撤稿記錄不符而中止。保留最新的私有資料庫與處置紀錄，先復原相符的 Git 歷史。鏡像會拒絕未核准、缺漏、分岔或過期的歷史及已回滾的詞典，並保留先前的 `LATEST`。若詞典落後，先重新建站再同步鏡像。發現未核准提交時請從已核對的乾淨備份恢復，直接刪檔再提交仍會在歷史中留下舊內容。
+
+舊安裝若缺少私有提交紀錄，預設暫停鏡像更新。僅在從獨立來源逐筆核准升級前的完整歷史後，才可為鏡像工作設定 `TEM_REVIEWED_LEGACY_TIP`，值為最後一筆已核准舊提交的完整雜湊。請獨立保管該值，不可從待驗證的工作目錄自動取得。此設定只涵蓋最早一段尚無私有紀錄的連續歷史，不能略過新版紀錄之間的缺口。
+
+舊目錄若只有缺少 `authorHash`，可用 `npm run manage -- site` 依私有同意紀錄補齊，再執行 `npm run manage -- verify` 和 `npm run manage -- mirror`。還原舊版備份時，系統會在核對檢查點後於停機狀態進行相同的目錄升級。
 
 ## 私有備份與還原
 

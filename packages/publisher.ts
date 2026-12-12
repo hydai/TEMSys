@@ -56,20 +56,25 @@ function runGit(dir: string, args: string[], output: 'pipe' | number = 'pipe') {
       ...args,
     ],
     {
-      env: { PATH: process.env.PATH, LANG: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+      env: {
+        PATH: process.env.PATH,
+        LANG: 'C',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_NO_REPLACE_OBJECTS: '1',
+      },
       stdio: ['ignore', output, 'pipe'],
       encoding: 'utf8',
     },
   )
 }
-// Catalogs and glossaries grow with the library. Pipe the complete Git blob
-// to a private file instead of buffering it in execFileSync's stdout.
-function readBlob(db: Store, ref: string, name: string) {
+// Catalogs, glossaries and commit lists can exceed execFileSync's stdout limit.
+function gitOutput(db: Store, dir: string, ...args: string[]) {
   const path = join(db.dir, 'blob-' + randomID())
   const fd = openSync(path, 'wx', 0o600)
   try {
-    runGit(here(db), ['cat-file', 'blob', ref + ':' + name], fd)
-    return JSON.parse(readFileSync(path, 'utf8'))
+    runGit(dir, args, fd)
+    return readFileSync(path, 'utf8')
   } finally {
     closeSync(fd)
     rmSync(path, { force: true })
@@ -121,7 +126,7 @@ function setup(db: Store) {
   return dir
 }
 function signedCatalog(db: Store, ref: string) {
-  const read = (name: string) => readBlob(db, ref, name)
+  const read = (name: string) => JSON.parse(gitOutput(db, here(db), 'cat-file', 'blob', ref + ':' + name))
   const catalog = catalogSchema.parse(read('catalog.json'))
   const auth = signatureSchema.parse(read('catalog.sig'))
   ensure(
@@ -271,6 +276,12 @@ function commit(
     }
     ensure(tip ? mainTip(db) === tip : !git(dir, 'branch', '--list', 'main'), '準備期間出版庫已更新')
     if (hash !== tip) {
+      // Only a commit produced by this verified staging operation gets a
+      // private record. Persist before promotion so a crash cannot orphan an
+      // authorized commit. Never grant trust to an unchanged or imported tip.
+      const parent = tip ?? ''
+      ensure(git(stage, 'log', '-1', '--format=%P', hash) === parent, '出版庫父提交不符')
+      db.set('publication-parent/' + hash, parent)
       git(dir, 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head', stage, hash)
       git(dir, 'merge', '--quiet', '--ff-only', hash)
       ensure(mainTip(db) === hash, '出版庫提交不符')
@@ -280,8 +291,8 @@ function commit(
     rmSync(stage, { recursive: true, force: true })
   }
 }
-function stageCatalog(db: Store, dir: string, catalog: Catalog, action: string) {
-  const glossary = db.terms().map(({ from, to, context, language, version, exceptions, aliases }) => ({
+function approvedGlossary(db: Store) {
+  return db.terms().map(({ from, to, context, language, version, exceptions, aliases }) => ({
     from,
     to,
     context,
@@ -290,6 +301,9 @@ function stageCatalog(db: Store, dir: string, catalog: Catalog, action: string) 
     exceptions,
     aliases,
   }))
+}
+function stageCatalog(db: Store, dir: string, catalog: Catalog, action: string) {
+  const glossary = approvedGlossary(db)
   write(dir, 'glossary.json', canonical(glossary))
   write(dir, 'catalog.json', canonical(catalog))
   write(dir, 'catalog.sig', canonical(signed(trustMessage(catalog, glossary), db.get('sign')!)))
@@ -389,6 +403,25 @@ function retract(db: Store, r: Row) {
 export function mirror(db: Store) {
   return exclusive(db, () => mirrorLocked(db))
 }
+function verifyHistory(db: Store, dir: string, tip: string) {
+  // A bundle exports every ancestor, even if a later commit removed a file.
+  // Compare the actual bundle's complete linear history to the private ledger.
+  const mismatch = '鏡像含未核准的出版歷史，請先復原'
+  ensure(git(dir, 'rev-parse', '--is-shallow-repository') === 'false', mismatch)
+  let expected = tip
+  let legacy = false
+  for (const line of gitOutput(db, dir, 'rev-list', '--parents', tip).trim().split('\n')) {
+    const [hash, parent = '', extra] = line.split(' ')
+    ensure(hash === expected && !extra, mismatch)
+    const recorded = db.get('publication-parent/' + hash)
+    // An independently audited, pinned legacy tip authenticates only the
+    // pre-ledger prefix. It cannot excuse a gap between recorded publications.
+    if (recorded === undefined && hash === process.env.TEM_REVIEWED_LEGACY_TIP) legacy = true
+    ensure(legacy ? recorded === undefined : recorded === parent, mismatch)
+    expected = parent
+  }
+  ensure(!expected, mismatch)
+}
 function mirrorLocked(db: Store) {
   const dir = here(db)
   const { catalog, tip: name } = baseline(db, 'check')
@@ -413,9 +446,11 @@ function mirrorLocked(db: Store) {
       '鏡像閱讀器檔案不符',
     )
     ensure(canonical(packed.catalog) === canonical(catalog), '鏡像目錄不符')
+    verifyHistory(db, tmp, name)
     db.tx(() => {
       ensure(mainTip(db) === name, '鏡像版本已變更')
       reconcile(db, packed.catalog)
+      ensure(canonical(packed.glossary) === canonical(approvedGlossary(db)), '鏡像詞典與核准紀錄不符')
       renameSync(staged, join(dest, name + '.bundle'))
       write(dest, 'LATEST', name)
     })
