@@ -445,6 +445,58 @@ test('authorized release recovers Git write, independent build, consent, correct
   assert.equal(inspect(here(db), trusted).editions.length, 0)
   assert.equal(readFileSync(join(dir, 'site', 'search.json'), 'utf8').includes('更正標題'), false)
 })
+test('backups require the checked out main branch even with a valid signed catalog', async (t) => {
+  const { db, tmp } = await fixture(t)
+  const tip = buildSite(db)
+  const dir = here(db)
+  const path = join(tmp, 'wrong-branch')
+  const reject = async () => {
+    assert.equal(git(dir, 'status', '--porcelain'), '')
+    await assert.rejects(snapshot(db, path, 'test only recovery secret'), /分支/)
+    assert.ok(!existsSync(path) && !existsSync(path + '.checkpoint'))
+  }
+  git(dir, 'switch', '-q', '-c', 'alternate')
+  commitTestCatalog(db)
+  assert.notEqual(git(dir, 'rev-parse', 'HEAD'), tip)
+  await reject()
+  git(dir, 'switch', '--detach', '-q', tip)
+  await reject()
+  // Change HEAD during the asynchronous SQLite copy. The bundle's actual
+  // advertised refs must still agree with the checkpoint captured above.
+  git(dir, 'switch', '-q', 'main')
+  const pending = snapshot(db, path, 'test only recovery secret')
+  git(dir, 'switch', '-q', 'alternate')
+  await assert.rejects(pending, /套件版本不符/)
+  assert.ok(!existsSync(path) && !existsSync(path + '.checkpoint'))
+})
+
+test('each restored installation reconciles its mirror even when the same tip was delivered', async (t) => {
+  const { db, tmp, ready } = await fixture(t)
+  ready()
+  work(db)
+  const tip = git(here(db), 'rev-parse', 'HEAD')
+  const pass = 'test only recovery secret'
+  let source = db
+  for (const n of [1, 2]) {
+    const path = join(tmp, 'backup-' + n)
+    const target = join(tmp, 'recovered-' + n)
+    await snapshot(source, path, pass)
+    recover(target, path, path + '.checkpoint', pass)
+    const restored = new Store(target, db.clock)
+    t.after(() => restored.close())
+    assert.equal(git(here(restored), 'symbolic-ref', 'HEAD'), 'refs/heads/main')
+    assert.ok(!existsSync(join(target, 'mirror/LATEST')))
+    resume(restored)
+    assert.throws(() => resume(restored))
+    assert.equal(restored.all("SELECT * FROM outbox WHERE dest='mirror' AND state='pending'").length, 1)
+    work(restored)
+    assert.equal(readFileSync(join(target, 'mirror/LATEST'), 'utf8'), tip)
+    const refs = git(here(restored), 'bundle', 'list-heads', join(target, 'mirror', tip + '.bundle'))
+    assert.deepEqual(refs.split('\n').sort(), [tip + ' HEAD', tip + ' refs/heads/main'])
+    source = restored
+  }
+})
+
 test('encrypted independent recovery holds sessions and refuses tampering, rollback and overwrite', async (t) => {
   const { db, tmp, submit, users, row, assign } = await fixture(t)
   buildSite(db)
@@ -1053,6 +1105,36 @@ test('claiming a scheduled paper records one Publishing transition even if publi
   assert.equal(events[0].actor, 'system')
   assert.equal(events[0].action, 'publishing')
   assert.equal(db.all("SELECT * FROM outbox WHERE id=? AND dest='publish'", id).length, 1)
+})
+
+test('reader promotion rejects a glossary superseded during a build or cache hit', async (t) => {
+  const { db, dir } = await fixture(t)
+  const web = new Store(dir, db.clock)
+  t.after(() => web.close())
+  const tx = db.tx.bind(db)
+  const site = join(dir, 'site')
+  const approve = (to: string) =>
+    web.run('INSERT INTO terms(value,approved) VALUES(?,1)', canonical({ ...termFixture, to }))
+  buildSite(db)
+  const initial = readlinkSync(site)
+  for (const cached of [true, false]) {
+    // Simulate a second process changing the glossary after staging and
+    // immediately before the publisher takes the final SQLite write lock.
+    db.tx = <T>(fn: () => T) => {
+      approve(cached ? '第一版' : '第二版')
+      return tx(fn)
+    }
+    assert.throws(() => buildSite(db), /詞典/)
+    assert.equal(readlinkSync(site), initial)
+    assert.deepEqual(readdirSync(join(dir, 'sites')), [initial.slice(6)])
+    assert.equal(readFileSync(join(site, 'glossary.json'), 'utf8'), '[]')
+  }
+  db.tx = tx
+  buildSite(db)
+  for (const archive of ['source.zip', 'offline.zip']) {
+    const files = unzipSync(readFileSync(join(site, archive)))
+    assert.equal(JSON.parse(Buffer.from(files['glossary.json']).toString())[0].to, '第二版')
+  }
 })
 
 test('site promotion refuses an intervening Git commit', async (t) => {

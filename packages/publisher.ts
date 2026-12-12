@@ -200,10 +200,18 @@ function reconcile(db: Store, catalog: Catalog, purpose: Purpose = 'check') {
   }
   ensure(!items.size, mismatch)
 }
-function mainTip(db: Store) {
+export function mainTip(db: Store) {
   const dir = here(db)
-  ensure(git(dir, 'symbolic-ref', 'HEAD') === 'refs/heads/main', '出版庫分支不符')
+  ensure(git(dir, 'rev-parse', '--symbolic-full-name', 'HEAD') === 'refs/heads/main', '出版庫分支不符')
   return git(dir, 'rev-parse', 'HEAD')
+}
+export function createPublicationBundle(db: Store, path: string, tip: string) {
+  const dir = here(db)
+  ensure(git(dir, 'rev-parse', '--is-shallow-repository') === 'false', '請復原完整發行歷史')
+  git(dir, 'bundle', 'create', path, 'refs/heads/main', 'HEAD')
+  git(dir, 'bundle', 'verify', path)
+  const refs = git(dir, 'bundle', 'list-heads', path).split('\n').sort()
+  ensure(canonical(refs) === canonical([tip + ' HEAD', tip + ' refs/heads/main']), '出版套件版本不符')
 }
 function checkTree(dir: string) {
   ensure(lstatSync(dir).isDirectory() && lstatSync(join(dir, '.git')).isDirectory())
@@ -425,7 +433,6 @@ function verifyHistory(db: Store, dir: string, tip: string) {
   ensure(!expected, mismatch)
 }
 function mirrorLocked(db: Store) {
-  const dir = here(db)
   const { catalog, tip: name } = baseline(db, 'check')
   ensure(name, '找不到出版庫版本')
   const dest = resolve(process.env.TEM_MIRROR ?? join(db.dir, 'mirror'))
@@ -435,10 +442,7 @@ function mirrorLocked(db: Store) {
   const staged = join(dest, '.' + randomID() + '.bundle')
   const tmp = mkdtempSync(join(db.dir, 'mirror-check-'))
   try {
-    git(dir, 'bundle', 'create', staged, 'main', 'HEAD')
-    git(dir, 'bundle', 'verify', staged)
-    const refs = git(dir, 'bundle', 'list-heads', staged).split('\n').sort()
-    ensure(canonical(refs) === canonical([name + ' HEAD', name + ' refs/heads/main']), '鏡像版本不符')
+    createPublicationBundle(db, staged, name)
     git(tmp, 'clone', '--no-local', '--quiet', staged, '.')
     git(tmp, 'fsck', '--full', '--strict', '--no-dangling')
     ensure(git(tmp, 'rev-parse', 'HEAD') === name && git(tmp, 'rev-parse', 'main') === name, '鏡像內容不符')
@@ -538,9 +542,11 @@ function buildSiteLocked(db: Store, reopen = false) {
   let promoted = false
   try {
     const checksum = rebuild ? buildSnapshot(db, hash, tmp, origin) : digest
+    const glossary = readFileSync(join(tmp, 'glossary.json'), 'utf8')
     db.tx(() => {
       ensure(mainTip(db) === hash, '建置期間出版庫已更新')
       reconcile(db, catalog)
+      ensure(glossary === canonical(approvedGlossary(db)), '建置期間核准詞典已更新')
       if (reopen) {
         ensure(!db.one("SELECT 1 FROM settings WHERE k LIKE 'pending-retraction/%'"), '撤稿尚未同步')
         db.set('quarantine', 'checked')

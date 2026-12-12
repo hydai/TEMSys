@@ -4,9 +4,17 @@ import { join, resolve, dirname } from 'node:path'
 import { backup, DatabaseSync } from 'node:sqlite'
 import { zipSync, unzipSync } from 'fflate'
 import { Store, ensure, hour } from './store.ts'
-import { git, here, buildSite, verifyLibrary, verifyRestoredLibrary } from './publisher.ts'
+import {
+  git,
+  here,
+  mainTip,
+  createPublicationBundle,
+  buildSite,
+  verifyLibrary,
+  verifyRestoredLibrary,
+} from './publisher.ts'
 import { sha } from './proofs.ts'
-import { canonical } from './shared.ts'
+import { canonical, randomID } from './shared.ts'
 
 const marker = Buffer.from('TEM1')
 function encrypt(data: Buffer, password: string) {
@@ -31,9 +39,9 @@ function decrypt(file: string, password: string) {
   return Buffer.concat([cipher.update(bytes.subarray(48)), cipher.final()])
 }
 // A separate copy of the latest checkpoint is needed to detect rollback.
-function checkpoint(db: Store) {
+function checkpoint(db: Store, head = mainTip(db)) {
   return canonical({
-    head: git(here(db), 'rev-parse', 'HEAD'),
+    head,
     staff: db.all('SELECT name,role,active,salt,passkey FROM staff ORDER BY name'),
     papers: db.all('SELECT id,author_key,doc FROM papers ORDER BY id').map((r) => sha(canonical(r))),
     spent: db.all('SELECT digest FROM spent ORDER BY digest'),
@@ -50,12 +58,13 @@ export async function snapshot(db: Store, target: string, password: string) {
   const dir = here(db),
     tmp = mkdtempSync(join(db.dir, 'backup-'))
   try {
-    const before = checkpoint(db)
+    const tip = mainTip(db)
+    const before = checkpoint(db, tip)
     verifyLibrary(db)
     ensure(!git(dir, 'status', '--porcelain'), '出版庫有待處理變更')
     ensure(!db.one("SELECT 1 FROM outbox WHERE dest='retract' AND state<>'done'"), '請先完成撤稿同步')
     await backup(db.db, join(tmp, 'data'))
-    git(dir, 'bundle', 'create', resolve(tmp, 'history'), 'main', 'HEAD')
+    createPublicationBundle(db, resolve(tmp, 'history'), tip)
     const mark = checkpoint(db)
     ensure(before === mark, '資料異動，請重試')
     const pack = encrypt(
@@ -91,7 +100,7 @@ export function recover(target: string, archive: string, latest: string, passwor
       raw.close()
     }
     writeFileSync(join(tmp, 'history.bundle'), data.bundle)
-    git(tmp, 'clone', '--no-local', '--quiet', resolve(tmp, 'history.bundle'), 'library')
+    git(tmp, 'clone', '--no-local', '--quiet', '--branch', 'main', resolve(tmp, 'history.bundle'), 'library')
     git(join(tmp, 'library'), 'remote', 'remove', 'origin')
     rmSync(join(tmp, 'history.bundle'))
     const db = new Store(tmp)
@@ -118,7 +127,13 @@ export function resume(db: Store) {
   ensure(db.get('restored') === 'hold', '此環境並未等待復原確認')
   verifyLibrary(db)
   buildSite(db)
-  db.set('restored', 'checked')
+  db.tx(() => {
+    ensure(db.get('restored') === 'hold', '此環境並未等待復原確認')
+    // Completed deliveries belong to the source installation. Even an
+    // unchanged tip needs a fresh verified bundle at the restored destination.
+    db.enqueue('restore/' + randomID() + '/mirror', '', 'mirror', '同步復原鏡像')
+    db.set('restored', 'checked')
+  })
 }
 export function purge(db: Store, days: number, apply = false) {
   ensure(Number.isSafeInteger(days) && days >= 1, '請明確指定保留天數')
