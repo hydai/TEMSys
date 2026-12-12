@@ -13,10 +13,20 @@ import {
 } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { Store, ensure, hour } from './store.ts'
-import { catalogSchema, list, inspect, trustMessage, type Catalog } from './archive.ts'
-import { canonical, randomID, releaseMessage, signatureSchema, type Row } from './shared.ts'
-import { pack, keypair, signed, valid } from './proofs.ts'
+import { DatabaseSync } from 'node:sqlite'
+import { Store, Problem, ensure, hour } from './store.ts'
+import {
+  authorHash,
+  readerDigest,
+  catalogSchema,
+  loadCatalog,
+  list,
+  inspect,
+  trustMessage,
+  type Catalog,
+} from './archive.ts'
+import { canonical, eligibility, randomID, releaseMessage, signatureSchema, type Row } from './shared.ts'
+import { pack, keypair, sha, signed, valid } from './proofs.ts'
 import { notify } from './editorial.ts'
 import { royaltyTitle } from './royalty.ts'
 
@@ -52,7 +62,32 @@ function write(dir: string, file: string, data: string | Buffer) {
   writeFileSync(temp, data, { flag: 'wx' })
   renameSync(temp, path)
 }
-export function setup(db: Store) {
+// The SQLite lock lives for the entire synchronous operation and is released
+// by the OS on exit. A slow build cannot outlive this lock. A separate file
+// leaves the editorial database available while Git and the reader run.
+function exclusive<T>(
+  db: Store,
+  fn: () => T,
+  busy: () => T = () => {
+    throw new Problem(409, '其他出版工作執行中')
+  },
+): T {
+  const lock = new DatabaseSync(join(db.dir, 'publisher.lock.db'))
+  try {
+    try {
+      lock.exec('BEGIN IMMEDIATE')
+    } catch (error) {
+      if ((error as { errcode?: number }).errcode === 5) return busy()
+      throw error
+    }
+    // Respect a lease left by a worker from the previous release.
+    if (Number(db.get('worker') ?? 0) > db.clock()) return busy()
+    return fn()
+  } finally {
+    lock.close()
+  }
+}
+function setup(db: Store) {
   const dir = here(db)
   mkdirSync(dir, { recursive: true })
   if (!existsSync(join(dir, '.git'))) git(dir, 'init', '-q', '-b', 'main')
@@ -66,8 +101,88 @@ export function setup(db: Store) {
     })
   return dir
 }
+function signedCatalog(db: Store, ref: string) {
+  const read = (name: string) => JSON.parse(git(here(db), 'show', ref + ':' + name))
+  const catalog = catalogSchema.parse(read('catalog.json'))
+  const auth = signatureSchema.parse(read('catalog.sig'))
+  ensure(
+    auth.key === db.get('public') &&
+      valid(auth.key, trustMessage(catalog, read('glossary.json')), auth.signature),
+    '已提交的目錄未通過驗證',
+  )
+  return catalog
+}
+type Purpose = 'check' | 'update' | 'retract'
+function reconcile(db: Store, catalog: Catalog, purpose: Purpose = 'check') {
+  const mismatch = '目錄與發行紀錄不符，請先復原'
+  const items = new Map(catalog.map((item) => [item.article, item]))
+  ensure(items.size === catalog.length, mismatch)
+  for (const r of db.papers()) {
+    const item = items.get(r.article)
+    if (!item) {
+      ensure(!r.releases.length, mismatch)
+      continue
+    }
+    items.delete(r.article)
+    ensure(item.entries.length >= r.releases.length, mismatch)
+    for (const [i, entry] of item.entries.entries()) {
+      const published = r.releases[i]
+      let consent
+      if (published) {
+        ensure(
+          entry.number === published.number &&
+            entry.root === published.root &&
+            entry.at === published.at &&
+            entry.summary === published.summary,
+          mismatch,
+        )
+        consent = published.consent
+      } else {
+        // Only a crash between a matching Git publication and its SQLite
+        // transaction may put Git exactly one release ahead.
+        ensure(
+          i === r.releases.length &&
+            r.status === 'Publishing' &&
+            !r.locked &&
+            entry.number === r.revision.number &&
+            entry.root === r.revision.root &&
+            entry.root === r.consent?.root &&
+            entry.summary === r.correction,
+          mismatch,
+        )
+        consent = r.consent
+      }
+      const expected = authorHash(consent?.signature)
+      // Upgrade v1 entries only from private approvals, never signatures.json.
+      if (entry.authorHash === undefined && purpose !== 'check' && consent) entry.authorHash = expected
+      ensure(entry.authorHash === expected, '作者簽章與發行紀錄不符')
+    }
+    if (r.status === 'Retracted') {
+      const pending =
+        purpose === 'retract' &&
+        db.get('pending-retraction/' + r.id) === 'hold' &&
+        db.one(
+          "SELECT 1 FROM outbox WHERE k=? AND id=? AND dest='retract' AND state IN ('pending','running')",
+          'remove/' + r.article,
+          r.id,
+        )
+      ensure(
+        item.removed
+          ? item.reason === r.reason && (!r.retractedAt || item.removed === r.retractedAt)
+          : pending,
+        '目錄與撤稿紀錄不符，請先完成撤稿同步',
+      )
+    } else ensure(!item.removed && !item.reason, mismatch)
+  }
+  ensure(!items.size, mismatch)
+}
+function mainTip(db: Store) {
+  const dir = here(db)
+  ensure(git(dir, 'symbolic-ref', 'HEAD') === 'refs/heads/main', '出版庫分支不符')
+  return git(dir, 'rev-parse', 'HEAD')
+}
 // Derive the next index from the signed Git tip, never from a half-written working file.
-function baseline(db: Store) {
+function baseline(db: Store, purpose: Purpose = 'update'): Catalog {
   const dir = setup(db)
   ensure(lstatSync(dir).isDirectory() && lstatSync(join(dir, '.git')).isDirectory())
   const allowed = new Set([
@@ -87,18 +202,27 @@ function baseline(db: Store) {
     else if (name !== '.git') ensure(lstatSync(path).isFile())
   }
   if (!git(dir, 'branch', '--list', 'main')) {
+    ensure(git(dir, 'symbolic-ref', 'HEAD') === 'refs/heads/main', '出版庫分支不符')
     ensure(!db.papers().some((r) => r.releases.length), '找不到已發行的 Git 歷史，請先復原')
     return []
   }
-  const read = (name: string) => JSON.parse(git(dir, 'show', 'HEAD:' + name))
-  const catalog = catalogSchema.parse(read('catalog.json'))
-  const auth = signatureSchema.parse(read('catalog.sig'))
-  ensure(
-    auth.key === db.get('public') &&
-      valid(auth.key, trustMessage(catalog, read('glossary.json')), auth.signature),
-    '已提交的目錄未通過驗證',
-  )
+  const catalog = signedCatalog(db, mainTip(db))
+  reconcile(db, catalog, purpose)
   return catalog
+}
+export function verifyLibrary(db: Store) {
+  const result = inspect(here(db), new Set([db.get('public')!]))
+  reconcile(db, result.catalog)
+  return result
+}
+// Only used in a private, held restore after the checkpoint has been verified.
+// Older bundles did not commit to author proofs. Require the original approvals.
+export function verifyRestoredLibrary(db: Store) {
+  ensure(db.get('restored') === 'hold')
+  if (loadCatalog(here(db)).some((item) => item.entries.some((e) => e.authorHash === undefined))) {
+    exclusive(db, () => commit(db, baseline(db), 'update catalog'))
+  }
+  verifyLibrary(db)
 }
 function commit(db: Store, catalog: Catalog, action: string) {
   const dir = here(db)
@@ -116,19 +240,16 @@ function commit(db: Store, catalog: Catalog, action: string) {
   write(dir, 'catalog.sig', canonical(signed(trustMessage(catalog, glossary), db.get('sign')!)))
   write(dir, 'publisher.pub', db.get('public')!)
   ensure(existsSync('dist/reader/rebuild.mjs'), '請先建置閱讀器')
-  {
-    cpSync('dist/reader', join(dir, 'reader'), { recursive: true })
-    write(
-      dir,
-      'README.md',
-      '# TEM 文章庫\n\n請從獨立來源核對出版者公鑰與建置工具。使用 Node.js 24 執行下列指令，參數為另行核對的公鑰及新的輸出目錄。\n\n    node reader/rebuild.mjs <publisher-key> ../site\n\n文章依各版 metadata 與圖片權利清單授權。保留署名、來源與修改說明。程式碼授權請見 reader/LICENSE。\n',
-    )
-  }
-  const files = list('dist/reader')
-  ensure(
-    canonical(files) === canonical(list(join(dir, 'reader'))) &&
-      files.every((f) => readFileSync(join(dir, 'reader', f)).equals(readFileSync(join('dist/reader', f)))),
-    '閱讀器檔案不符',
+  const digest = readFileSync('dist/reader.sha256', 'utf8')
+  ensure(readerDigest('dist/reader') === digest, '閱讀器建置清單不符')
+  const output = join(dir, 'reader')
+  rmSync(output, { recursive: true, force: true })
+  cpSync('dist/reader', output, { recursive: true })
+  ensure(readerDigest(output) === digest, '閱讀器檔案不符')
+  write(
+    dir,
+    'README.md',
+    '# TEM 文章庫\n\n請從獨立來源核對出版者公鑰與建置工具。使用 Node.js 24 執行下列指令，參數為另行核對的公鑰及新的輸出目錄。\n\n    node reader/rebuild.mjs <publisher-key> ../site\n\n文章依各版 metadata 與圖片權利清單授權。保留署名、來源與修改說明。程式碼授權請見 reader/LICENSE。\n',
   )
   inspect(dir, new Set([db.get('public')!]))
   git(dir, 'add', '--all', '--', '.')
@@ -141,8 +262,14 @@ function commit(db: Store, catalog: Catalog, action: string) {
   return git(dir, 'rev-parse', 'HEAD')
 }
 export function publish(db: Store, r: Row) {
-  const dir = setup(db),
+  return exclusive(db, () => publishLocked(db, r))
+}
+function publishLocked(db: Store, r: Row) {
+  const dir = here(db),
     catalog = baseline(db)
+  const current = db.getPaper(r.id)?.row
+  ensure(current?.status === 'Publishing' && current.version === r.version && current.article === r.article)
+  r = current
   const rev = r.revision
   ensure(r.status === 'Publishing' && rev.root === r.consent?.root && !r.locked)
   const { files, root } = pack(r.article, rev, rev.number, rev.previous)
@@ -154,34 +281,62 @@ export function publish(db: Store, r: Row) {
   }
   ensure(!item.removed)
   const entry = item.entries.find((e) => e.number === rev.number)
-  if (entry) ensure(entry.root === root, '公開版本衝突', 409)
-  else {
-    ensure((item.entries.at(-1)?.root ?? null) === rev.previous, '前一版不符', 409)
-    const folder = join(dir, 'articles', r.article, 'v' + rev.number)
-    mkdirSync(join(folder, 'assets'), { recursive: true })
-    for (const [name, bytes] of Object.entries(files)) write(folder, name, bytes)
-    const pub = signed(releaseMessage(r.article, rev, 'publisher'), db.get('sign')!)
-    write(
-      folder,
-      'signatures.json',
-      canonical({ publisher: pub, ...(r.consent.signature ? { author: r.consent.signature } : {}) }),
+  if (entry) {
+    ensure(entry.root === root, '公開版本衝突', 409)
+    const path = 'articles/' + r.article + '/v' + rev.number + '/manifest.json'
+    ensure(git(dir, 'rev-parse', '--is-shallow-repository') === 'false', '請復原完整發行歷史')
+    const hash = git(dir, 'log', '--first-parent', '--diff-filter=A', '--format=%H', '--', path)
+      .split('\n')
+      .at(-1)
+    ensure(hash && sha(git(dir, 'show', hash + ':' + path)) === root, '原始出刊提交不符')
+    const first = signedCatalog(db, hash)
+      .find((i) => i.article === r.article)
+      ?.entries.find((e) => e.number === rev.number)
+    ensure(
+      first &&
+        first.root === entry.root &&
+        first.at === entry.at &&
+        first.summary === entry.summary &&
+        (first.authorHash === undefined || first.authorHash === entry.authorHash),
+      '原始出刊目錄不符',
     )
-    item.entries.push({ root, number: rev.number, summary: r.correction, at: db.clock() })
+    return { hash, at: entry.at }
   }
+  ensure((item.entries.at(-1)?.root ?? null) === rev.previous, '前一版不符', 409)
+  const folder = join(dir, 'articles', r.article, 'v' + rev.number)
+  mkdirSync(join(folder, 'assets'), { recursive: true })
+  for (const [name, bytes] of Object.entries(files)) write(folder, name, bytes)
+  const pub = signed(releaseMessage(r.article, rev, 'publisher'), db.get('sign')!)
+  write(
+    folder,
+    'signatures.json',
+    canonical({ publisher: pub, ...(r.consent.signature ? { author: r.consent.signature } : {}) }),
+  )
+  item.entries.push({
+    root,
+    authorHash: authorHash(r.consent.signature),
+    number: rev.number,
+    summary: r.correction,
+    at: db.clock(),
+  })
   const hash = commit(db, catalog, 'publish ' + r.article + ' v' + rev.number)
   return { hash, at: item.entries.at(-1)!.at }
 }
 function retract(db: Store, r: Row) {
-  const catalog = baseline(db),
+  const catalog = baseline(db, 'retract'),
     item = catalog.find((i) => i.article === r.article)
   ensure(item && r.status === 'Retracted')
-  item.removed = item.removed || db.clock()
+  item.removed = item.removed || r.retractedAt || db.clock()
   item.reason = r.reason
   rmSync(join(here(db), 'articles', item.article), { recursive: true, force: true })
   return commit(db, catalog, 'retract ' + item.article)
 }
 export function mirror(db: Store) {
+  return exclusive(db, () => mirrorLocked(db))
+}
+function mirrorLocked(db: Store) {
   const dir = here(db)
+  const catalog = baseline(db, 'check')
   const dest = resolve(process.env.TEM_MIRROR ?? join(db.dir, 'mirror'))
   mkdirSync(dest, { recursive: true })
   const name = git(dir, 'rev-parse', 'HEAD')
@@ -189,12 +344,27 @@ export function mirror(db: Store) {
   if (!existsSync(join(dest, name + '.bundle')))
     git(dir, 'bundle', 'create', join(dest, name + '.bundle'), 'main', 'HEAD')
   git(dir, 'bundle', 'verify', join(dest, name + '.bundle'))
-  write(dest, 'LATEST', name)
+  db.tx(() => {
+    ensure(mainTip(db) === name, '鏡像版本已變更')
+    reconcile(db, catalog)
+    write(dest, 'LATEST', name)
+  })
   return name
 }
 export function buildSite(db: Store) {
-  const dir = setup(db)
-  const hash = commit(db, baseline(db), 'update catalog')
+  return exclusive(db, () => buildSiteLocked(db))
+}
+export function unquarantine(db: Store) {
+  return exclusive(db, () => {
+    ensure(!db.one("SELECT 1 FROM settings WHERE k LIKE 'pending-retraction/%'"), '撤稿尚未同步')
+    verifyLibrary(db)
+    return buildSiteLocked(db, true)
+  })
+}
+function buildSiteLocked(db: Store, reopen = false) {
+  const dir = here(db)
+  const catalog = baseline(db)
+  const hash = commit(db, catalog, 'update catalog')
   const site = resolve(db.dir, 'sites', hash)
   if (!existsSync(join(site, 'index.html'))) {
     const tmp = site + '-' + randomID()
@@ -215,14 +385,25 @@ export function buildSite(db: Store) {
     )
     renameSync(tmp, site)
   }
-  const link = join(db.dir, '.next')
-  if (existsSync(link)) unlinkSync(link)
-  symlinkSync(join('sites', hash), link, 'dir')
-  renameSync(link, join(db.dir, 'site'))
+  db.tx(() => {
+    ensure(mainTip(db) === hash, '建置期間出版庫已更新')
+    reconcile(db, catalog)
+    if (reopen) {
+      ensure(!db.one("SELECT 1 FROM settings WHERE k LIKE 'pending-retraction/%'"), '撤稿尚未同步')
+      db.set('quarantine', 'checked')
+    }
+    const link = join(db.dir, '.next')
+    if (existsSync(link)) unlinkSync(link)
+    symlinkSync(join('sites', hash), link, 'dir')
+    renameSync(link, join(db.dir, 'site'))
+  })
   return hash
 }
 
 type Job = { k: string; id: string; dest: string; message: string; tries: number }
+const followKey = (r: Row) => 'follow/' + r.id + '/' + r.followUp + '/' + r.editor
+const needsFollowUp = (r: Row, now: number) =>
+  now >= r.followUp && ((r.status === 'Submitted' && !r.responded) || r.status === 'Delayed')
 export function due(db: Store) {
   const now = db.clock()
   db.tx(() => {
@@ -233,12 +414,8 @@ export function due(db: Store) {
         db.save(r)
         db.enqueue('pub/' + r.article + '/' + r.revision.root, r.id, 'publish', '出版')
       }
-      if (
-        (!r.responded || r.status === 'Delayed') &&
-        now >= r.followUp &&
-        ['Submitted', 'Delayed'].includes(r.status)
-      ) {
-        db.enqueue('follow/' + r.id + '/' + r.followUp + '/' + r.editor, r.id, r.editor, '請跟進審稿進度')
+      if (needsFollowUp(r, now)) {
+        db.enqueue(followKey(r), r.id, r.editor, '請跟進審稿進度')
       }
       if (
         ['InReview', 'ChangesRequested'].includes(r.status) &&
@@ -261,8 +438,15 @@ function deliver(db: Store, job: Job) {
   const r = db.getPaper(id)?.row
   if (dest === 'publish') {
     if (!r || r.status !== 'Publishing') return 'cancelled'
-    const result = publish(db, r)
+    const result = publishLocked(db, r)
     db.tx(() => {
+      const latest = db.getPaper(id)?.row
+      ensure(
+        latest?.status === 'Publishing' &&
+          latest.version === r.version &&
+          latest.revision.root === r.revision.root,
+        '發行狀態已變更',
+      )
       r.releases.push({
         consent: structuredClone(r.consent),
         number: r.revision.number,
@@ -272,9 +456,8 @@ function deliver(db: Store, job: Job) {
         at: result.at,
         summary: r.correction,
       })
-      r.royaltyTitle ??= royaltyTitle(
-        r.revision.title + ' by ' + r.revision.byline + '-' + r.article.slice(0, 8),
-      ).title
+      if (r.releases.length === 1 && eligibility(r.revision) === '可模擬評級')
+        db.enqueue(k + '/royalty', id, 'system/royalty', '核對稿費標題')
       r.status = 'Published'
       r.version++
       r.updated = db.clock()
@@ -284,60 +467,73 @@ function deliver(db: Store, job: Job) {
       db.enqueue(k + '/site', id, 'site', '更新閱讀站')
       db.enqueue(k + '/mirror', id, 'mirror', '同步鏡像')
     })
+  } else if (dest === 'system/royalty') {
+    if (!r || r.status === 'Retracted' || r.royaltyTitle) return 'cancelled'
+    const original = [...r.history, r.revision].find((v) => v.seq === r.releases[0]?.seq)
+    ensure(original && original.root === r.releases[0].root, '首版稿件不符')
+    if (eligibility(original) !== '可模擬評級') return 'cancelled'
+    try {
+      r.royaltyTitle = royaltyTitle(
+        original.title + ' by ' + original.byline + '-' + r.article.slice(0, 8),
+      ).title
+    } catch {
+      db.record('system', id, 'royaltyPending', r.status)
+      notify(db, r, '稿費標題待核對，暫停模擬領款')
+      db.save(r)
+      return 'failed'
+    }
+    db.save(r)
   } else if (dest === 'retract') {
     if (!r || r.status !== 'Retracted') return 'cancelled'
     retract(db, r)
     db.enqueue(k + '/site', id, 'site', '移除已撤稿文章')
     db.enqueue(k + '/mirror', id, 'mirror', '同步撤稿')
   } else if (dest === 'site') {
-    buildSite(db)
+    buildSiteLocked(db)
     if (k.startsWith('remove/')) db.run('DELETE FROM settings WHERE k=?', 'pending-retraction/' + id)
-  } else if (dest === 'mirror') mirror(db)
+  } else if (dest === 'mirror') mirrorLocked(db)
   else if (
     !r ||
     !db.user(dest) ||
     (!r.reviewers.includes(dest) && r.editor !== dest) ||
-    (k.startsWith('follow/') && ((r.responded && r.status !== 'Delayed') || !k.endsWith('/' + r.editor)))
+    (k.startsWith('follow/') && (!needsFollowUp(r, db.clock()) || k !== followKey(r) || dest !== r.editor))
   )
     return 'cancelled'
   return 'done'
 }
 export function work(db: Store, limit = 50) {
   ensure(db.get('restored') !== 'hold', '復原尚未核對')
-  const now = db.clock()
-  // A single lease protects the Git worktree even when two schedulers start together.
-  const lease = db.tx(() => {
-    if (Number(db.get('worker') ?? 0) > now) return false
-    db.set('worker', String(now + 300000))
-    return true
-  })
-  if (!lease) return
-  try {
-    due(db)
-    for (let i = 0; i < limit; i++) {
-      const job = db.one<Job>(
-        `UPDATE outbox SET state='running',until_at=? WHERE k=(SELECT k FROM outbox
+  exclusive(
+    db,
+    () => {
+      due(db)
+      for (let i = 0; i < limit; i++) {
+        const job = db.one<Job>(
+          `UPDATE outbox SET state='running',until_at=? WHERE k=(SELECT k FROM outbox
  WHERE (state='pending' AND due<=?) OR (state='running' AND until_at<=?) ORDER BY due,rowid LIMIT 1) RETURNING *`,
-        db.clock() + 300000,
-        db.clock(),
-        db.clock(),
-      )
-      if (!job) break
-      try {
-        const state = deliver(db, job)
-        db.run('UPDATE outbox SET state=? WHERE k=?', state, job.k)
-      } catch (e) {
-        db.run(
-          'UPDATE outbox SET state=?,tries=tries+1,due=? WHERE k=?',
-          job.tries >= 4 ? 'failed' : 'pending',
-          db.clock() + 1000 * 2 ** job.tries,
-          job.k,
+          db.clock() + 300000,
+          db.clock(),
+          db.clock(),
         )
-        if (process.env.NODE_ENV === 'test') console.error(e)
+        if (!job) break
+        try {
+          const complete = () => {
+            const state = deliver(db, job)
+            db.run('UPDATE outbox SET state=? WHERE k=?', state, job.k)
+          }
+          if (['publish', 'retract', 'site', 'mirror'].includes(job.dest)) complete()
+          else db.tx(complete)
+        } catch (e) {
+          db.run(
+            'UPDATE outbox SET state=?,tries=tries+1,due=? WHERE k=?',
+            job.tries >= 4 ? 'failed' : 'pending',
+            db.clock() + 1000 * 2 ** job.tries,
+            job.k,
+          )
+          if (process.env.NODE_ENV === 'test') console.error(e)
+        }
       }
-      db.set('worker', String(db.clock() + 300000))
-    }
-  } finally {
-    db.set('worker', '0')
-  }
+    },
+    () => {},
+  )
 }

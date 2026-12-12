@@ -1,9 +1,8 @@
 import { resolve } from 'node:path'
 import { existsSync } from 'node:fs'
 import { Store, ensure, secret } from '../packages/store.ts'
-import { buildSite, mirror, work, here } from '../packages/publisher.ts'
+import { buildSite, mirror, work, here, unquarantine, verifyLibrary } from '../packages/publisher.ts'
 import { snapshot, recover, purge, resume } from '../packages/recovery.ts'
-import { inspect } from '../packages/archive.ts'
 import { roles } from '../packages/shared.ts'
 process.umask(0o077)
 const [op, a, b, c] = process.argv.slice(2)
@@ -69,7 +68,7 @@ if (op === 'restore') {
         console.log(mirror(db))
         break
       case 'verify':
-        console.log(inspect(here(db), new Set([db.get('public')!])).batch)
+        console.log(verifyLibrary(db).batch)
         break
       case 'backup':
         ensure(a && pass, '指定備份路徑及 TEM_BACKUP_PASSWORD')
@@ -82,10 +81,7 @@ if (op === 'restore') {
         db.set('quarantine', 'hold')
         break
       case 'unquarantine':
-        ensure(!db.one("SELECT 1 FROM settings WHERE k LIKE 'pending-retraction/%'"), '撤稿尚未同步')
-        inspect(here(db), new Set([db.get('public')!]))
-        buildSite(db)
-        db.set('quarantine', 'checked')
+        unquarantine(db)
         break
       case 'purge':
         console.log(purge(db, Number(a), b === '--apply'))

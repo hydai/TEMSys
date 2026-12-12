@@ -4,10 +4,9 @@ import { join, resolve, dirname } from 'node:path'
 import { backup, DatabaseSync } from 'node:sqlite'
 import { zipSync, unzipSync } from 'fflate'
 import { Store, ensure, hour } from './store.ts'
-import { git, here, buildSite } from './publisher.ts'
+import { git, here, buildSite, verifyLibrary, verifyRestoredLibrary } from './publisher.ts'
 import { sha } from './proofs.ts'
 import { canonical } from './shared.ts'
-import { inspect } from './archive.ts'
 
 const marker = Buffer.from('TEM1')
 function encrypt(data: Buffer, password: string) {
@@ -52,7 +51,7 @@ export async function snapshot(db: Store, target: string, password: string) {
     tmp = mkdtempSync(join(db.dir, 'backup-'))
   try {
     const before = checkpoint(db)
-    inspect(dir, new Set([db.get('public')!]))
+    verifyLibrary(db)
     ensure(!git(dir, 'status', '--porcelain'), '出版庫有待處理變更')
     ensure(!db.one("SELECT 1 FROM outbox WHERE dest='retract' AND state<>'done'"), '請先完成撤稿同步')
     await backup(db.db, join(tmp, 'data'))
@@ -98,7 +97,6 @@ export function recover(target: string, archive: string, latest: string, passwor
     const db = new Store(tmp)
     try {
       ensure(record.fingerprint === sha(checkpoint(db)), '處置或權限不一致')
-      inspect(here(db), new Set([db.get('public')!]))
       db.tx(() => {
         db.run('DELETE FROM sessions')
         db.run('DELETE FROM challenges')
@@ -106,6 +104,7 @@ export function recover(target: string, archive: string, latest: string, passwor
         db.set('restored', 'hold')
         db.run("UPDATE outbox SET state='pending',until_at=0 WHERE state='running'")
       })
+      verifyRestoredLibrary(db)
     } finally {
       db.close()
     }
@@ -117,7 +116,7 @@ export function recover(target: string, archive: string, latest: string, passwor
 }
 export function resume(db: Store) {
   ensure(db.get('restored') === 'hold', '此環境並未等待復原確認')
-  inspect(here(db), new Set([db.get('public')!]))
+  verifyLibrary(db)
   buildSite(db)
   db.set('restored', 'checked')
 }

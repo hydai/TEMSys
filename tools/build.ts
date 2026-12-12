@@ -1,8 +1,8 @@
 import { build, type Metafile } from 'esbuild'
-import { mkdirSync, cpSync, writeFileSync, readFileSync, readdirSync } from 'node:fs'
+import { mkdirSync, rmSync, cpSync, writeFileSync, readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { sha } from '../packages/proofs.ts'
-import { list } from '../packages/archive.ts'
+import { list, readerDigest } from '../packages/archive.ts'
 
 function notices(inputs: Metafile['inputs']) {
   const deps = new Set(['node_modules/katex'])
@@ -27,6 +27,8 @@ function notices(inputs: Metafile['inputs']) {
 
 for (const mode of ['author', 'staff', 'reader']) {
   const folder = 'dist/' + mode
+  // Distribution directories are generated in full. Never authorize an old asset.
+  rmSync(folder, { recursive: true, force: true })
   mkdirSync(folder, { recursive: true })
   cpSync('apps/style.css', join(folder, 'style.css'))
   cpSync('node_modules/katex/dist/katex.min.css', join(folder, 'katex.min.css'))
@@ -55,6 +57,7 @@ for (const mode of ['author', 'staff', 'reader']) {
       },
     })
     writeFileSync(folder + '/NOTICE.txt', notices({ ...search.metafile.inputs, ...reader.metafile.inputs }))
+    writeFileSync('dist/reader.sha256', readerDigest(folder))
     continue
   }
   const client = await build({

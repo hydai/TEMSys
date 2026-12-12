@@ -127,6 +127,7 @@ export type Row = {
     seq: number
   }[]
   reason: string
+  retractedAt?: number
   correction: string
   royaltyTitle?: string
   fixtureRecipient?: string

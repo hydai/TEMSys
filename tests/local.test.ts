@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, existsSync, copyFileSync, symlinkSync, writeFileSync, rmSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { resolve } from 'node:path'
 import { randomBytes } from 'node:crypto'
@@ -84,3 +84,22 @@ test('device selector skips downloads and accepts only valid indices into approv
   await assert.rejects(select())
   assert.equal(created, destroyed)
 })
+
+test(
+  'a fresh build never authorizes a leftover reader asset',
+  { skip: !existsSync('node_modules/esbuild') },
+  (t) => {
+    mkdirSync('.local', { recursive: true })
+    const dir = mkdtempSync(resolve('.local', 'build-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    copyFileSync('LICENSE', resolve(dir, 'LICENSE'))
+    for (const name of ['node_modules', 'apps', 'packages']) symlinkSync(resolve(name), resolve(dir, name))
+    mkdirSync(resolve(dir, 'dist/reader'), { recursive: true })
+    const canary = resolve(dir, 'dist/reader/obsolete.txt')
+    writeFileSync(canary, 'PRIVATE_CANARY')
+    const result = spawnSync(process.execPath, [resolve('tools/build.ts')], { cwd: dir, encoding: 'utf8' })
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(existsSync(canary), false)
+    assert.ok(existsSync(resolve(dir, 'dist/reader/rebuild.mjs')))
+  },
+)

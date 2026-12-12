@@ -13,12 +13,14 @@ import {
   type Draft,
   type Signature,
 } from './shared.ts'
-import { checkRelease, pack, tree, valid } from './proofs.ts'
+import { checkRelease, pack, sha, tree, valid } from './proofs.ts'
 
 const digest = z.string().regex(/^[0-9a-f]{64}$/)
 const entry = z.strictObject({
   number: z.int().positive(),
   root: digest,
+  // Missing only on old catalogs. Offline verification rejects such editions.
+  authorHash: digest.nullable().optional(),
   summary: optionalText(300),
   at: z.int().positive(),
 })
@@ -53,6 +55,12 @@ export function list(dir: string, prefix = ''): string[] {
       return stat.isDirectory() ? list(join(dir, name), prefix + name + '/') : [prefix + name]
     })
     .sort()
+}
+export function authorHash(author?: Signature) {
+  return author ? sha(canonical(author)) : null
+}
+export function readerDigest(dir: string) {
+  return sha(canonical(list(dir).map((name) => [name, sha(readFileSync(join(dir, name)))])))
 }
 const metaSchema = z.strictObject({
   article_id: id,
@@ -125,6 +133,7 @@ export function inspect(dir: string, trusted: Set<string>) {
       const r = { ...d, number: entry.number, previous, root, seq: entry.number, created: entry.at }
       if (!checkRelease(item.article, r, proofs.publisher, 'publisher', trusted))
         throw Error('發行者簽章無效')
+      if (entry.authorHash !== authorHash(proofs.author)) throw Error('作者簽章與出版目錄不符')
       if (
         proofs.author &&
         !checkRelease(item.article, r, proofs.author, 'author', new Set([proofs.author.key]))

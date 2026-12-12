@@ -268,7 +268,8 @@ function Decisions({ db, r, run, result }: { db: Dashboard; r: Row; run: Run; re
           >
             查看出刊頁 ↗
           </a>
-          {editor && eligible && (
+          {editor && eligible && !r.royaltyTitle && <p>稿費標題待核對，暫停模擬領款。</p>}
+          {editor && eligible && r.royaltyTitle && (
             <details>
               <summary>模擬稿費 v2</summary>
               <small>離線假資料 · 正式領款暫緩</small>

@@ -366,22 +366,24 @@ function Author() {
                 </>
               )}
               {row.consent && <p>已確認第 {row.revision.seq} 版 · CC BY-SA 4.0</p>}
-              {row.status === 'Published' && eligibility(row.revision) === '可模擬評級' && (
-                <>
-                  <p>僅測試逐稿隨機地址，不收真實錢包。</p>
-                  <p className="digest">{row.fixtureRecipient}</p>
-                  <button
-                    onClick={() =>
-                      run('recipient', {
-                        address: 'wallet:' + randomID(),
-                        previous: row.fixtureRecipient ?? null,
-                      })
-                    }
-                  >
-                    {row.fixtureRecipient ? '更換合成地址' : '確認合成地址'}
-                  </button>
-                </>
-              )}
+              {row.status === 'Published' &&
+                eligibility(row.revision) === '可模擬評級' &&
+                row.royaltyTitle && (
+                  <>
+                    <p>僅測試逐稿隨機地址，不收真實錢包。</p>
+                    <p className="digest">{row.fixtureRecipient}</p>
+                    <button
+                      onClick={() =>
+                        run('recipient', {
+                          address: 'wallet:' + randomID(),
+                          previous: row.fixtureRecipient ?? null,
+                        })
+                      }
+                    >
+                      {row.fixtureRecipient ? '更換合成地址' : '確認合成地址'}
+                    </button>
+                  </>
+                )}
               {row.status === 'Published' &&
                 row.consent?.permissions.map((kind) => (
                   <button key={kind} onClick={() => run('revokeMedia', { kind })}>

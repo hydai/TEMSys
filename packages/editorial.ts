@@ -627,6 +627,7 @@ function execute(db: Store, a: Actor, b: Action): unknown {
       ensure(editor && r.releases.length && r.status !== 'Retracted')
       r.reason = text(300).parse(data.reason)
       r.status = 'Retracted'
+      r.retractedAt = now
       r.scheduled = 0
       r.adaptations.forEach((t) => (t.state = 'cancelled'))
       db.set('pending-retraction/' + r.id, 'hold')
@@ -642,6 +643,7 @@ function execute(db: Store, a: Actor, b: Action): unknown {
     case 'recipient': {
       ensure(author(a) && eligibility(r.revision) === '可模擬評級')
       state('Published')
+      ensure(r.royaltyTitle, '稿費標題待核對', 409)
       const { address, previous } = z
         .strictObject({ address: z.string().regex(/^wallet:[a-f0-9]{32}$/), previous: z.string().nullable() })
         .parse(data)

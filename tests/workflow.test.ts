@@ -1,8 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync, readFileSync, existsSync, writeFileSync } from 'node:fs'
+import {
+  mkdtempSync,
+  renameSync,
+  readlinkSync,
+  mkdirSync,
+  rmSync,
+  readFileSync,
+  existsSync,
+  writeFileSync,
+} from 'node:fs'
 import { join, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
+import { DatabaseSync } from 'node:sqlite'
 import { PNG } from 'pngjs'
 import { redeem } from '../packages/quota.ts'
 import { publicIssuer, issue } from '../packages/issuer.ts'
@@ -20,9 +30,19 @@ import {
   type Draft,
 } from '../packages/shared.ts'
 import { render, lint, checkLinks } from '../packages/render.ts'
-import { buildSite, work, publish, due, here, git } from '../packages/publisher.ts'
+import {
+  verifyRestoredLibrary,
+  buildSite,
+  unquarantine,
+  work,
+  publish,
+  mirror,
+  due,
+  here,
+  git,
+} from '../packages/publisher.ts'
 import { recover, snapshot, resume, purge } from '../packages/recovery.ts'
-import { inspect, list } from '../packages/archive.ts'
+import { inspect, list, trustMessage, authorHash } from '../packages/archive.ts'
 import { simulate, royaltyTitle, replay, type Event } from '../packages/royalty.ts'
 
 delete process.env.TEM_MIRROR
@@ -256,6 +276,12 @@ test('authorized release recovers Git write, independent build, consent, correct
   assert.throws(() => run(author, 'withdraw'))
   tick(23 * hour) // Dec 12 23:00 UTC is Dec 13 07:00 in Taipei.
   const first = publish(db, row())
+  // A separate catalog change can land after Git commit but before the release is saved.
+  db.run(
+    'INSERT INTO terms(value,approved) VALUES(?,1)',
+    canonical({ from: 'leaf', to: '葉節點', context: '樹', language: 'zh-TW', exceptions: [], aliases: [] }),
+  )
+  assert.notEqual(buildSite(db), first.hash)
   work(db)
   assert.equal(row().status, 'Published')
   assert.equal(row().releases[0].commit, first.hash)
@@ -264,6 +290,15 @@ test('authorized release recovers Git write, independent build, consent, correct
   const { editions, batch } = inspect(here(db), trusted)
   assert.equal(batch!.root.length, 64)
   assert.equal(editions.length, 1)
+  const proofPath = join(here(db), editions[0].path, 'signatures.json')
+  const proofs = JSON.parse(readFileSync(proofPath, 'utf8'))
+  writeFileSync(proofPath, canonical({ publisher: proofs.publisher }))
+  assert.throws(() => inspect(here(db), trusted), /作者簽章/)
+  const replacement = signed(message, keypair().privateKey)
+  assert.ok(checkRelease(row().article, row().revision, replacement, 'author', new Set([replacement.key])))
+  writeFileSync(proofPath, canonical({ ...proofs, author: replacement }))
+  assert.throws(() => inspect(here(db), trusted), /作者簽章/)
+  writeFileSync(proofPath, canonical(proofs))
   const original = join(here(db), editions[0].path, 'article.md')
   writeFileSync(original, 'changed')
   assert.throws(() => inspect(here(db), trusted))
@@ -307,7 +342,14 @@ test('authorized release recovers Git write, independent build, consent, correct
   assert.equal(row().releases.length, 2)
   assert.equal(row().royaltyTitle, title)
   assert.equal(row().revision.previous, row().releases[0].root)
+  const safe = join(tmp, 'newer')
+  renameSync(here(db), safe)
+  renameSync(clone, here(db))
+  assert.throws(() => buildSite(db), /發行紀錄/)
+  renameSync(here(db), clone)
+  renameSync(safe, here(db))
   run('editor', 'retract', { reason: '測試撤稿' })
+  assert.throws(() => mirror(db), /撤稿/)
   work(db)
   db.enqueue('stale', row().id, 'site', 'old')
   work(db)
@@ -673,4 +715,180 @@ test('unique moved quotes keep both original and current Unicode positions', asy
   assert.deepEqual(thread.anchor, anchor)
   assert.deepEqual(thread.currentAnchor, { ...anchor, start: 5, end: 6 })
   assert.equal(thread.needsAnchor, false)
+})
+
+test('queued follow-ups are cancelled on withdrawal or a new deadline', async (t) => {
+  for (const withdraw of [true, false]) {
+    const { db, run, author, submit, assign, tick } = await fixture(t)
+    submit()
+    const delay = () => run('editor', 'delay', { reason: '另約審查', followUp: db.clock() + hour })
+    if (!withdraw) delay()
+    tick(72 * hour)
+    due(db)
+    const reminders = () =>
+      db
+        .all<{ state: string }>("SELECT state FROM outbox WHERE k LIKE 'follow/%' ORDER BY rowid")
+        .map((x) => x.state)
+    assert.deepEqual(reminders(), ['pending'])
+    if (withdraw) run(author, 'withdraw')
+    else {
+      assign()
+      delay()
+    }
+    work(db)
+    assert.deepEqual(reminders(), ['cancelled'])
+    tick(hour)
+    work(db)
+    assert.deepEqual(reminders(), withdraw ? ['cancelled'] : ['cancelled', 'done'])
+  }
+})
+
+test('invalid royalty titles do not block publication or the reader', async (t) => {
+  for (const reward of ['領取', '待決'] as const) {
+    const { db, dir, draft, submit, assign, approve, consent, schedule, row, run, author } = await fixture(t)
+    submit({ ...draft, title: '\u200b', reward })
+    assign()
+    approve()
+    consent()
+    schedule()
+    work(db)
+    assert.equal(row().status, 'Published')
+    assert.equal(row().releases.length, 1)
+    assert.equal(row().royaltyTitle, undefined)
+    if (reward === '領取')
+      assert.throws(
+        () => run(author, 'recipient', { address: 'wallet:' + randomID(), previous: null }),
+        /待核對/,
+      )
+    assert.equal(inspect(here(db), new Set([db.get('public')!])).editions.length, 1)
+    assert.ok(existsSync(join(dir, 'site', 'read', row().article, 'index.html')))
+    assert.equal(
+      db.all("SELECT * FROM audit WHERE action='royaltyPending'").length,
+      reward === '領取' ? 1 : 0,
+    )
+    assert.equal(db.all("SELECT * FROM outbox WHERE dest='publish' AND state<>'done'").length, 0)
+  }
+})
+
+test('manual publication and mirror commands honor the worker lease', async (t) => {
+  const { db, ready, row, tick } = await fixture(t)
+  const hash = buildSite(db)
+  ready()
+  due(db)
+  db.set('quarantine', 'hold')
+  const blocked = () => {
+    for (const run of [
+      () => buildSite(db),
+      () => mirror(db),
+      () => publish(db, row()),
+      () => unquarantine(db),
+    ])
+      assert.throws(run, /出版工作/)
+    work(db)
+    assert.equal(git(here(db), 'rev-parse', 'HEAD'), hash)
+    assert.equal(db.get('quarantine'), 'hold')
+  }
+  db.set('worker', String(db.clock() + 5000))
+  blocked()
+  tick(5001)
+  const lock = new DatabaseSync(join(db.dir, 'publisher.lock.db'))
+  try {
+    lock.exec('BEGIN IMMEDIATE')
+    tick(hour)
+    blocked()
+  } finally {
+    lock.close()
+  }
+  work(db)
+  assert.equal(row().status, 'Published')
+})
+
+test('site promotion refuses an intervening Git commit', async (t) => {
+  const { db, dir } = await fixture(t)
+  buildSite(db)
+  const site = readlinkSync(join(dir, 'site'))
+  db.run(
+    'INSERT INTO terms(value,approved) VALUES(?,1)',
+    canonical({ from: 'leaf', to: '葉節點', context: '樹', language: 'zh-TW', exceptions: [], aliases: [] }),
+  )
+  // Simulate an external Git change just before the final promotion transaction.
+  const tx = db.tx.bind(db)
+  db.tx = <T>(fn: () => T) => {
+    commitTestCatalog(db)
+    return tx(fn)
+  }
+  assert.throws(() => buildSite(db), /建置期間/)
+  assert.equal(readlinkSync(join(dir, 'site')), site)
+})
+
+test('a valid pre-retraction bundle cannot replace a withdrawn edition', async (t) => {
+  const { db, dir, tmp, ready, row, run } = await fixture(t)
+  ready()
+  work(db)
+  const latest = () => readFileSync(join(dir, 'mirror', 'LATEST'), 'utf8')
+  const old = latest()
+  const { editions } = inspect(here(db), new Set([db.get('public')!]))
+  const proofPath = join(here(db), editions[0].path, 'signatures.json')
+  const proofs = readFileSync(proofPath, 'utf8')
+  const author = signed(releaseMessage(row().article, row().revision, 'author'), keypair().privateKey)
+  writeFileSync(proofPath, canonical({ ...JSON.parse(proofs), author }))
+  assert.throws(() => inspect(here(db), new Set([db.get('public')!])), /作者簽章/)
+  writeFileSync(proofPath, proofs)
+  run('editor', 'retract', { reason: '測試撤稿' })
+  work(db)
+  const head = latest(),
+    site = readlinkSync(join(dir, 'site'))
+  assert.notEqual(head, old)
+  assert.ok(!db.get('pending-retraction/' + row().id))
+  renameSync(here(db), join(tmp, 'newer'))
+  git(tmp, 'clone', '--quiet', join(dir, 'mirror', old + '.bundle'), here(db))
+  assert.equal(inspect(here(db), new Set([db.get('public')!])).editions.length, 1)
+  assert.throws(() => buildSite(db), /撤稿/)
+  assert.throws(() => mirror(db), /撤稿/)
+  assert.equal(latest(), head)
+  assert.equal(readlinkSync(join(dir, 'site')), site)
+})
+
+function commitTestCatalog(db: Store) {
+  const subject = 'docs(publication): update catalog'
+  assert.match(subject, /^docs\(publication\): [a-z ]+$/)
+  git(here(db), 'commit', '-q', '--allow-empty', '-m', subject)
+  assert.equal(git(here(db), 'log', '-1', '--pretty=%s'), subject)
+}
+
+test('legacy author proofs require the matching private approval to upgrade', async (t) => {
+  const { db, submit, assign, approve, schedule, run, row, author } = await fixture(t)
+  submit()
+  assign()
+  approve()
+  const message = releaseMessage(row().article, row().revision, 'author')
+  const signature = signed(message, keypair().privateKey)
+  run(author, 'consent', {
+    policy,
+    root: row().revision.root,
+    rights: '本人擁有權利',
+    permissions: [],
+    signature,
+  })
+  schedule()
+  work(db)
+  const dir = here(db),
+    trusted = new Set([db.get('public')!])
+  const { catalog, glossary, editions } = inspect(dir, trusted)
+  delete catalog[0].entries[0].authorHash
+  writeFileSync(join(dir, 'catalog.json'), canonical(catalog))
+  writeFileSync(join(dir, 'catalog.sig'), canonical(signed(trustMessage(catalog, glossary), db.get('sign')!)))
+  git(dir, 'add', '--', 'catalog.json', 'catalog.sig')
+  commitTestCatalog(db)
+  assert.throws(() => inspect(dir, trusted), /作者簽章/)
+  assert.throws(() => mirror(db), /作者簽章/)
+  const path = join(dir, editions[0].path, 'signatures.json')
+  const proofs = readFileSync(path, 'utf8')
+  writeFileSync(path, canonical({ ...JSON.parse(proofs), author: signed(message, keypair().privateKey) }))
+  db.set('restored', 'hold')
+  assert.throws(() => verifyRestoredLibrary(db), /作者簽章/)
+  writeFileSync(path, proofs)
+  verifyRestoredLibrary(db)
+  assert.equal(inspect(dir, trusted).catalog[0].entries[0].authorHash, authorHash(signature))
+  assert.equal(db.get('restored'), 'hold')
 })
