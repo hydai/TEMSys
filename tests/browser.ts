@@ -20,6 +20,7 @@ const password = 'synthetic-sample'
 db.manage('editor', 'editor', password)
 db.manage('referee', 'reviewer', password)
 const invite = db.invite()
+const otherInvite = db.invite()
 buildSite(db)
 // Simulate an operator restoring stale reader files without rolling back SQLite.
 for (const file of ['index.html', 'search.json', 'source.zip', 'offline.zip'])
@@ -47,6 +48,15 @@ const visible = (page: Page, text: string) => page.getByText(text, { exact: true
 const screens = resolve('.local/screens')
 mkdirSync(screens, { recursive: true })
 const pages: Page[] = []
+// Send the first write to the real server, then truncate its response. The
+// second attempt must carry exactly the original command and a new nonce.
+const retries = new Map<Page, { action: string; commands: unknown[]; nonces: string[] }>()
+function loseReply(page: Page, action: string) {
+  const retry = { action, commands: [] as unknown[], nonces: [] as string[] }
+  retries.set(page, retry)
+  return retry
+}
+const retryText = '未收到完整回應，請以相同內容重試'
 async function newPage(n: number, width = 1360) {
   const page = await browser.newPage({ viewport: { width, height: 925 } })
   pages.push(page)
@@ -55,7 +65,7 @@ async function newPage(n: number, width = 1360) {
   page.on('console', (m) => {
     if (m.type() === 'error') errors.push(m.text().slice(0, 200))
   })
-  await page.route('**/*', (route) => {
+  await page.route('**/*', async (route) => {
     const req = route.request()
     if (![0, 1, 2].some((i) => req.url().startsWith(root(i) + '/'))) {
       errors.push('External request')
@@ -66,6 +76,29 @@ async function newPage(n: number, width = 1360) {
       errors.push('Grant sent with manuscript')
     if (n === 0 && req.url().endsWith('/api/issue') && req.postData()?.includes('Merkle'))
       errors.push('Manuscript sent to issuer')
+    const retry = retries.get(page)
+    if (retry && req.url().endsWith('/api/message')) {
+      const envelope = req.postDataJSON()
+      const cmd = envelope.request ?? envelope
+      if (cmd.action === retry.action) {
+        retry.commands.push(cmd)
+        retry.nonces.push(envelope.nonce)
+        if (retry.commands.length === 1) {
+          const result = await route.fetch()
+          if (!result.ok()) errors.push('Ambiguous write failed before response')
+          if (cmd.action === 'submit') {
+            if (
+              !(await page.getByLabel('文章標題').isDisabled()) ||
+              !(await button(page, '載入範例').isDisabled()) ||
+              (await page.locator('.cm-content').isEditable())
+            )
+              errors.push('Draft editable during submission')
+          }
+          return route.fulfill({ status: 200, contentType: 'application/json', body: '{' })
+        }
+        retries.delete(page)
+      }
+    }
     return route.continue()
   })
   await page.goto(root(n))
@@ -121,8 +154,17 @@ try {
   await author.getByLabel('已保存復原包及密碼').check()
   await author.getByLabel('一次性投稿額度').fill(invite)
   await author.getByLabel(/已檢查內文/).check()
+  await click(author, '撰寫')
+  const submitRetry = loseReply(author, 'submit')
+  await click(author, '送出投稿')
+  await visible(author, retryText)
+  assert.deepEqual(errors, [])
+  assert.ok(await author.getByLabel('文章標題').isEnabled())
   await click(author, '送出投稿')
   await visible(author, '待分派')
+  assert.equal(submitRetry.commands.length, 2)
+  assert.deepEqual(submitRetry.commands[0], submitRetry.commands[1])
+  assert.notEqual(submitRetry.nonces[0], submitRetry.nonces[1])
   const editor = await newPage(1)
   await signIn(editor, 'editor')
   const cdp = await editor.context().newCDPSession(editor)
@@ -168,15 +210,24 @@ try {
   await click(editor, '要求修訂')
   await visible(editor, '待修訂')
   await author.reload()
-  async function recover(page: Page) {
+  async function recover(page: Page, path = backup) {
     await click(page, '取回稿件')
-    await page.getByLabel('復原檔').setInputFiles(backup)
+    await page.getByLabel('復原檔').setInputFiles(path)
     await page.getByLabel('復原密碼').fill(password)
     await click(page, '取回稿件與回覆')
     await visible(page, '待修訂')
   }
   await recover(author)
   const second = await newPage(0)
+  await click(second, '載入範例')
+  await second.getByLabel('文章標題').fill('待續新稿')
+  await second.getByLabel('本機加密密碼').fill(password)
+  const more = second.waitForEvent('download')
+  await click(second, '建立並下載復原包')
+  const secondBackup = join(tmp, 'second.json')
+  await (await more).saveAs(secondBackup)
+  await second.getByLabel('已保存復原包及密碼').check()
+  await second.getByLabel('一次性投稿額度').fill(otherInvite)
   await recover(second)
   await click(second, '撰寫新版')
   await second.getByLabel('文章標題').fill('另一頁的修訂')
@@ -258,8 +309,10 @@ try {
   await click(second, '檢視以第 1 版為基礎的草稿')
   assert.equal(await second.getByLabel('文章標題').inputValue(), '另一頁的修訂')
   assert.ok(await button(second, '送回修訂').isDisabled())
-  await second.close()
-  pages.splice(pages.indexOf(second), 1)
+  await click(second, '回到未送出的新稿')
+  assert.equal(await second.getByLabel('文章標題').inputValue(), '待續新稿')
+  assert.equal(await second.getByLabel('一次性投稿額度').inputValue(), otherInvite)
+  assert.ok(await second.getByLabel('已保存復原包及密碼').isChecked())
   await click(editor, '更新')
   await visible(editor, '已修訂')
   await click(editor, '交回重審')
@@ -270,6 +323,14 @@ try {
   assert.equal(await reviewer.evaluate(() => window.getSelection()?.toString()), quote)
   await click(reviewer, '確認結案')
   await reviewer.getByText(/必要 · 已結案/).waitFor()
+  const commentRetry = loseReply(reviewer, 'comment')
+  await reviewer.getByLabel('僅內部').check()
+  await reviewer.getByLabel('審稿意見').fill('只應出現一次')
+  await click(reviewer, '送出意見')
+  await visible(reviewer, retryText)
+  await click(reviewer, '送出意見')
+  await reviewer.locator('.thread').filter({ hasText: '只應出現一次' }).waitFor()
+  assert.deepEqual(commentRetry.commands[0], commentRetry.commands[1])
   await checkPrevious(reviewer, '同意本版出刊')
   await click(reviewer, '同意本版出刊')
   await reviewer.getByText(/1 位已同意/).waitFor()
@@ -284,10 +345,15 @@ try {
   await author.getByLabel('動畫', { exact: true }).check()
   await author.getByLabel(/使用獨立發表金鑰/).check()
   await author.getByLabel('發表金鑰備份密碼').fill(password)
+  const consentRetry = loseReply(author, 'consent')
   const publicationKey = author.waitForEvent('download')
   await click(author, '確認定稿與授權')
   assert.equal((await publicationKey).suggestedFilename(), 'publication-key.json')
+  await visible(author, retryText)
+  await click(author, '確認定稿與授權')
   await visible(author, '已授權')
+  assert.deepEqual(consentRetry.commands[0], consentRetry.commands[1])
+  assert.notEqual(consentRetry.nonces[0], consentRetry.nonces[1])
   await click(editor, '更新')
   await click(editor, '立即出刊')
   await visible(editor, '待出刊')
@@ -366,6 +432,60 @@ try {
   await refreshList('0 篇')
   assert.equal(await catalog.locator('.entry').count(), 0)
   await visible(catalog, '還沒有已出刊的文章。')
+  // The parked draft still has its own key and credit. Open it in two
+  // author tabs, then make prior publication mandatory while one tab is stale.
+  await second.getByLabel(/已檢查內文/).check()
+  await click(second, '送出投稿')
+  await visible(second, '待分派')
+  await click(editor, '稿件清單')
+  await click(editor, '更新')
+  await editor.locator('.row').filter({ hasText: '待續新稿' }).click()
+  await editor.getByLabel('referee').check()
+  await click(editor, '確認指派')
+  await visible(editor, '審稿中')
+  await editor.getByLabel('審稿意見').fill('請確認是否曾發表')
+  await click(editor, '送出意見')
+  await editor.locator('.thread').waitFor()
+  await click(editor, '要求修訂')
+  await visible(editor, '待修訂')
+  await click(second, '更新進度')
+  await click(second, '撰寫新版')
+  await second.getByLabel('文章標題').fill('舊分頁修訂')
+  await click(second, '回到審稿進度')
+  const third = await newPage(0)
+  await recover(third, secondBackup)
+  await third.getByPlaceholder('逐項回覆…').fill('有既刊版本')
+  await click(third, '回覆')
+  await third.getByText(/必要 · 待確認/).waitFor()
+  await click(third, '撰寫新版')
+  await third.getByLabel('曾在其他地方發表').check()
+  await third.getByLabel('非識別性說明').fill('合成既刊來源')
+  await third.getByLabel(/已檢查內文/).check()
+  await click(third, '送回修訂')
+  await visible(third, '已修訂')
+  await click(editor, '更新')
+  await click(editor, '交回重審')
+  await visible(editor, '審稿中')
+  await click(editor, '要求修訂')
+  await visible(editor, '待修訂')
+  await click(second, '更新進度')
+  await click(second, '檢視以第 1 版為基礎的草稿')
+  second.on('dialog', (d) => d.accept())
+  await click(second, '改以目前稿版為基礎')
+  assert.equal(await second.getByLabel('文章標題').inputValue(), '舊分頁修訂')
+  const prior = second.getByLabel('曾在其他地方發表')
+  assert.ok((await prior.isChecked()) && (await prior.isDisabled()))
+  await click(second, '載入範例')
+  assert.ok((await prior.isChecked()) && (await prior.isDisabled()))
+  const source = second.getByLabel('非識別性說明')
+  assert.equal(await source.inputValue(), '合成既刊來源')
+  await source.fill('')
+  await second.getByLabel(/已檢查內文/).check()
+  await click(second, '送回修訂')
+  await visible(second, '既刊稿請補上非識別性說明')
+  await source.fill('已重新核對合成來源')
+  await click(second, '送回修訂')
+  await visible(second, '已修訂')
   const mobile = await newPage(0, 390)
   await visible(mobile, '投稿設定')
   await mobile.screenshot({ path: screens + '/mobile.png', fullPage: true })
@@ -374,7 +494,7 @@ try {
   assert.deepEqual(errors, [])
   assert.ok(logs.every((x) => ![invite, password, 'Merkle', 'referee'].some((v) => x.includes(v))))
   console.log(
-    'Local browser OK: passkey, encrypted recovery, assignment, reply, revision, approval, consent, publication, simulated payment, animation export and cancellation, search, desktop + mobile. No external page requests.',
+    'Local browser OK: stale snapshot, write retries, recovery, concurrent drafts, prior publication, passkey, revision, approval, consent, publication, simulated payment, animation, search, desktop + mobile. No external page requests.',
   )
 } catch (e) {
   console.error(errors, logs.slice(-4))

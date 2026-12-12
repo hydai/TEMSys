@@ -40,7 +40,20 @@ import {
 } from '../packages/shared.ts'
 import { createKit, send, signature, download, decrypt, encrypt, type Kit } from './keys.ts'
 import { redeem, type Credit } from '../packages/quota.ts'
-import { post, Field, Shell, Checks, Preview, Reading, command, Status, useTask, type Run } from './ui.tsx'
+import {
+  post,
+  Field,
+  Shell,
+  Checks,
+  Preview,
+  Reading,
+  readCommand,
+  Status,
+  useTask,
+  useWrites,
+  UnconfirmedWrite,
+  type Run,
+} from './ui.tsx'
 import { render } from '../packages/render.ts'
 const ext = [markdown()]
 const sample: Draft = {
@@ -84,6 +97,9 @@ async function imageAsset(file: File, index: number) {
   if (data.length > 2800000) throw Error('轉檔後圖片超過 2 MB')
   return { name: 'image-' + index + '.png', data, credit: '', rights: '自製 CC BY-SA 4.0' as const }
 }
+function keepPrior(draft: Draft, base?: Draft): Draft {
+  return base?.prior && !draft.prior ? { ...draft, prior: true, source: base.source } : draft
+}
 function Author() {
   const [terms, setTerms] = useState<Term[]>([])
   useEffect(() => {
@@ -99,7 +115,7 @@ function Author() {
   // Keep drafts in this tab only. Reading or replying can advance row.version
   // without changing the manuscript revision the local edits were based on.
   const draftKey = row ? row.id + '/' + (edit ?? row.revision.seq) : 'new'
-  const draft = drafts[draftKey] ?? blank()
+  const draft = keepPrior(drafts[draftKey] ?? blank(), row?.revision)
   const stale = !!row && (edit !== row.revision.seq || row.status !== 'ChangesRequested')
   const otherBases = row
     ? Object.keys(drafts).filter(
@@ -107,7 +123,9 @@ function Author() {
       )
     : []
   const [restore, open] = useState(false),
-    [kit, store] = useState<Kit | null>(null),
+    [activeKit, store] = useState<Kit | null>(null),
+    [newKit, saveKit] = useState<Kit | null>(null),
+    [restorePassword, unlock] = useState(''),
     [pass, secret] = useState(''),
     [invite, code] = useState(''),
     [rights, choose] = useState(''),
@@ -115,11 +133,16 @@ function Author() {
   const [attest, attested] = useState(false),
     [signed, sign] = useState(false),
     [ready, confirm] = useState(false)
+  const kit = row ? activeKit : newKit
+  const { write } = useWrites()
   const { task, busy, alert, setNotice } = useTask()
   const file = useRef<HTMLInputElement>(null)
   const editor = useRef<import('@uiw/react-codemirror').ReactCodeMirrorRef>(null)
   const update = (value: Partial<Draft>) =>
-    saveDrafts((current) => ({ ...current, [draftKey]: { ...(current[draftKey] ?? blank()), ...value } }))
+    saveDrafts((current) => {
+      const existing = keepPrior(current[draftKey] ?? blank(), row?.revision)
+      return { ...current, [draftKey]: keepPrior({ ...existing, ...value }, row?.revision) }
+    })
   function discard() {
     saveDrafts((current) => {
       const next = { ...current }
@@ -129,13 +152,15 @@ function Author() {
     toggle(null)
   }
   const refresh = async (k: Kit) => {
-    const r = await send<Row>(k, command('read', { id: k.id, version: 0 }))
+    const r = await send<Row>(k, readCommand({ id: k.id, version: 0 }))
     load(r)
     toggle(null)
     open(false)
     store(k)
     choose('')
     permit([])
+    sign(false)
+    unlock('')
     secret('')
   }
   const run: Run = (action, data) =>
@@ -147,7 +172,14 @@ function Author() {
         if (!checked.success) throw Error('請檢查欄位與身分資訊，內容尚未送出')
         data = checked.data
       }
-      await send(kit, command(action, row, data))
+      await write(
+        kit.key,
+        action,
+        row,
+        data ?? {},
+        (request) => send(kit, request),
+        action === 'recipient' ? async () => ({ address: 'wallet:' + randomID() }) : undefined,
+      )
       await refresh(kit)
     })
   function insert(value: string) {
@@ -163,10 +195,11 @@ function Author() {
   }
   const backup = async (k: Kit) => {
     download('tem-' + k.id.slice(0, 8) + '.json', await encrypt(k, pass))
-    store(k)
+    saveKit(k)
     secret('')
     confirm(false)
   }
+  const rotation = useRef<{ base: string; k: Kit } | null>(null)
   const credit = useRef<Credit | null>(null)
   const submit = () =>
     task(async () => {
@@ -192,29 +225,43 @@ function Author() {
         )
       }
       if (stale) throw Error('請核對最新稿版後再送回修訂')
-      const cmd = row
-        ? command('revise', row, { draft, seq: edit })
-        : command('submit', { id: kit.id, version: 0 }, { invite: credit.current, draft })
-      await send(kit, cmd)
-      discard()
-      credit.current = null
-      code('')
+      await write(
+        kit.key,
+        row ? 'revise' : 'submit',
+        row ?? { id: kit.id, version: 0 },
+        row ? { draft, seq: edit } : { invite: credit.current, draft },
+        (request) => send(kit, request),
+      )
       await refresh(kit)
+      discard()
+      if (!row) {
+        credit.current = null
+        code('')
+        saveKit(null)
+        confirm(false)
+      }
       setNotice(row ? '新版已送回' : '已收件，請保留復原包')
     })
   const tools = (
     <>
-      <button className="quiet" onClick={() => open(!restore)}>
+      <button className="quiet" disabled={busy} onClick={() => open(!restore)}>
         <FileKey2 /> 取回稿件
       </button>
       {row && (
         <button
+          disabled={busy}
           onClick={() => {
-            if (!Object.keys(drafts).length || window.confirm('另寫新稿將清除本頁未送出的草稿，確定繼續？'))
-              location.reload()
+            load(null)
+            store(null)
+            toggle(null)
+            open(false)
+            unlock('')
+            secret('')
+            attested(false)
+            modeSet('撰寫')
           }}
         >
-          另寫新稿
+          {drafts.new || newKit || invite ? '回到未送出的新稿' : '另寫新稿'}
         </button>
       )}
     </>
@@ -225,15 +272,16 @@ function Author() {
       <p>解密只在本機進行。請勿上傳錢包或常用金鑰。</p>
       <input aria-label="復原檔" type="file" ref={file} accept=".json" />
       <Field label="復原密碼">
-        <input value={pass} type="password" onChange={(e) => secret(e.target.value)} />
+        <input value={restorePassword} type="password" onChange={(e) => unlock(e.target.value)} />
       </Field>
       <button
+        disabled={busy}
         className="primary"
         onClick={() =>
           task(async () => {
             const f = file.current?.files?.[0]
             if (!f || f.size > 4096) throw Error('請選擇復原包')
-            await refresh(await decrypt(await f.text(), pass))
+            await refresh(await decrypt(await f.text(), restorePassword))
           })
         }
       >
@@ -348,15 +396,24 @@ function Author() {
                           permissions,
                           root: row.revision.root,
                         }
-                        if (signed) {
-                          const k = await createKit(row.article)
-                          data.signature = await signature(
-                            k,
-                            releaseMessage(row.article, row.revision, 'author'),
-                          )
-                          download('publication-key.json', await encrypt(k, pass))
-                        }
-                        await send(kit, command('consent', row, data))
+                        await write(
+                          kit.key + (signed ? '/signed' : ''),
+                          'consent',
+                          row,
+                          data,
+                          (request) => send(kit, request),
+                          signed
+                            ? async () => {
+                                const k = await createKit(row.article)
+                                const proof = await signature(
+                                  k,
+                                  releaseMessage(row.article, row.revision, 'author'),
+                                )
+                                download('publication-key.json', await encrypt(k, pass))
+                                return { signature: proof }
+                              }
+                            : undefined,
+                        )
                         await refresh(kit)
                       })
                     }
@@ -375,7 +432,6 @@ function Author() {
                     <button
                       onClick={() =>
                         run('recipient', {
-                          address: 'wallet:' + randomID(),
                           previous: row.fixtureRecipient ?? null,
                         })
                       }
@@ -399,19 +455,32 @@ function Author() {
                 <button
                   onClick={() =>
                     task(async () => {
-                      const k = await createKit(row.id)
+                      const base = kit.key + '/' + row.version
+                      const k = rotation.current?.base === base ? rotation.current.k : await createKit(row.id)
                       const box = await encrypt(k, pass)
                       download('tem-next-' + k.id.slice(0, 8) + '.json', box)
                       if (!window.confirm('已妥善保存新復原包？確認輪替後舊包將會失效。')) return
-                      await send(
-                        kit,
-                        command(
-                          'rotate',
-                          row,
-                          await signature(k, 'tem-rotate-v1/' + row.id + '/' + row.version + '/' + kit.key),
-                        ),
+                      rotation.current = { base, k }
+                      const proof = await signature(
+                        k,
+                        'tem-rotate-v1/' + row.id + '/' + row.version + '/' + kit.key,
                       )
+                      try {
+                        await write(kit.key, 'rotate', row, proof, (request) => send(kit, request))
+                      } catch (e) {
+                        // A successful rotation immediately revokes the previous
+                        // key. Check the new key before asking for another attempt.
+                        if (!(e instanceof UnconfirmedWrite)) throw e
+                        try {
+                          await refresh(k)
+                        } catch {
+                          throw e
+                        }
+                        rotation.current = null
+                        return
+                      }
                       await refresh(k)
+                      rotation.current = null
                     })
                   }
                 >
@@ -450,6 +519,7 @@ function Author() {
         </div>
         <div className="inline">
           <button
+            disabled={busy}
             onClick={() => {
               if (!draft.markdown || window.confirm('以範例替換本機草稿？')) update(sample)
             }}
@@ -461,7 +531,7 @@ function Author() {
           </button>
         </div>
       </div>
-      <div className="columns">
+      <fieldset className="columns draft-fields" disabled={busy}>
         <section className="paper">
           <div className="toolbar">
             <div className="tabs">
@@ -564,6 +634,8 @@ function Author() {
               {mode !== '預覽' && (
                 <CodeMirror
                   ref={editor}
+                  editable={!busy}
+                  readOnly={busy}
                   value={draft.markdown}
                   extensions={ext}
                   basicSetup={{
@@ -742,7 +814,7 @@ function Author() {
                       if (!window.confirm('已核對新版？這會以目前草稿取代該版在本頁的草稿，不會自動送出。'))
                         return
                       saveDrafts((current) => {
-                        const next = { ...current, [key]: draft }
+                        const next = { ...current, [key]: keepPrior(draft, row.revision) }
                         delete next[draftKey]
                         return next
                       })
@@ -774,7 +846,7 @@ function Author() {
             )}
           </section>
         </aside>
-      </div>
+      </fieldset>
     </Shell>
   )
 }

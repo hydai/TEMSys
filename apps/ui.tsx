@@ -11,6 +11,9 @@ import {
   statuses,
   eligibility,
   randomID,
+  canonical,
+  encode,
+  hex,
   licenseURL,
 } from '../packages/shared.ts'
 import { lint, render, checkLinks } from '../packages/render.ts'
@@ -24,16 +27,31 @@ export const date = (t: number) =>
     minute: '2-digit',
   })
 export type Run = (action: string, data?: Record<string, unknown>) => Promise<boolean>
+export class UnconfirmedWrite extends Error {
+  constructor() {
+    super('未收到完整回應，請以相同內容重試')
+  }
+}
 export async function post<T>(path: string, data: unknown = {}, token = ''): Promise<T> {
-  const r = await fetch('/api/' + path, {
-    method: 'POST',
-    credentials: 'omit',
-    cache: 'no-store',
-    referrerPolicy: 'no-referrer',
-    headers: { 'Content-Type': 'application/json', ...(token ? { 'X-Tem-Token': token } : {}) },
-    body: JSON.stringify(data),
-  })
-  const json = await r.json()
+  let r: Response, json
+  try {
+    r = await fetch('/api/' + path, {
+      method: 'POST',
+      credentials: 'omit',
+      cache: 'no-store',
+      referrerPolicy: 'no-referrer',
+      headers: { 'Content-Type': 'application/json', ...(token ? { 'X-Tem-Token': token } : {}) },
+      body: JSON.stringify(data),
+    })
+    json = await r.json()
+    if (r.status >= 500 || !json || typeof json !== 'object') throw Error('伺服器回應異常')
+  } catch (e) {
+    if (path === 'message') {
+      const body = data as { action?: string; request?: Action }
+      if ((body.request?.action ?? body.action) !== 'read') throw new UnconfirmedWrite()
+    }
+    throw e
+  }
   if (!r.ok) throw Error(json.error ?? '操作失敗')
   return json as T
 }
@@ -82,12 +100,48 @@ export function useTask() {
       ) : null,
   }
 }
-export function command(
-  action: string,
-  r?: Pick<Row, 'id' | 'version'> | null,
-  data: Record<string, unknown> = {},
-): Action {
-  return { action, id: r?.id ?? randomID(), version: r?.version ?? 0, data, op: randomID() }
+export function readCommand(r: Pick<Row, 'id' | 'version'>): Action {
+  return { action: 'read', id: r.id, version: r.version, data: {}, op: randomID() }
+}
+type Target = Pick<Row, 'id' | 'version'> | null
+type Fields = Record<string, unknown>
+// Keep only the IDs and generated fields of unacknowledged commands in this
+// tab. User input (including passwords and drafts) is supplied again on retry.
+export function useWrites() {
+  const pending = useRef(new Map<string, { id: string; op: string; generated: Fields }>())
+  async function write<T>(
+    scope: string,
+    action: string,
+    target: Target,
+    data: Fields,
+    deliver: (request: Action) => Promise<T>,
+    generate?: () => Promise<Fields>,
+  ) {
+    const version = target?.version ?? 0
+    const identity = canonical([scope, action, target?.id ?? null, version, data])
+    const key = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', encode(identity))))
+    const attempt = pending.current.get(key) ?? {
+      id: target?.id ?? randomID(),
+      op: randomID(),
+      generated: generate ? await generate() : {},
+    }
+    const request = {
+      id: attempt.id,
+      op: attempt.op,
+      action,
+      version,
+      data: { ...data, ...attempt.generated },
+    }
+    try {
+      const result = await deliver(request)
+      pending.current.delete(key)
+      return result
+    } catch (e) {
+      if (e instanceof UnconfirmedWrite) pending.current.set(key, attempt)
+      throw e
+    }
+  }
+  return { write, clearWrites: () => pending.current.clear() }
 }
 export function Shell({
   children,

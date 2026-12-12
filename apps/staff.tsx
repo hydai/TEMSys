@@ -15,7 +15,18 @@ import {
 import { statuses, roles, type Row, type Staff, type Term, eligibility } from '../packages/shared.ts'
 import { selectSources } from '../packages/selector.ts'
 import { download } from './keys.ts'
-import { Reading, Field, Shell, post, useTask, command, Status, date, type Run } from './ui.tsx'
+import {
+  Reading,
+  Field,
+  Shell,
+  post,
+  useTask,
+  useWrites,
+  readCommand,
+  Status,
+  date,
+  type Run,
+} from './ui.tsx'
 
 type Dashboard = {
   staff: Staff
@@ -218,9 +229,7 @@ function Decisions({ db, r, run, result }: { db: Dashboard; r: Row; run: Run; re
             <details>
               <summary>延遲或退稿</summary>
               <textarea value={reason} placeholder="給作者的說明" onChange={(e) => note(e.target.value)} />
-              <button onClick={() => run('delay', { reason, followUp: Date.now() + 72 * 3600_000 })}>
-                延遲三天
-              </button>{' '}
+              <button onClick={() => run('delay', { reason })}>延遲三天</button>{' '}
               {s === 'InReview' && (
                 <button
                   className="danger"
@@ -382,7 +391,9 @@ function Desk() {
     [status, filter] = useState('')
   const [token, auth] = useState(() => sessionStorage.getItem('tem.staff') ?? '')
   const { task, alert, busy, setNotice } = useTask()
+  const { write, clearWrites } = useWrites()
   function clear() {
+    clearWrites()
     sessionStorage.clear()
     auth('')
     setDb(null)
@@ -392,7 +403,7 @@ function Desk() {
   async function refresh(t: string, current?: Row | null) {
     try {
       setDb(await post<Dashboard>('overview', {}, t))
-      if (current) load(await post<Row>('message', command('read', current), t))
+      if (current) load(await post<Row>('message', readCommand(current), t))
     } catch (e) {
       load(null)
       if (e instanceof Error && e.message === '請重新登入') clear()
@@ -429,8 +440,11 @@ function Desk() {
   }
   const run: Run = (action, payload = {}) =>
     task(async () => {
+      if (!db) return
       const { row: target, ...data } = payload
-      if (action === 'selectMedia') {
+      const generate = async (): Promise<Record<string, unknown>> => {
+        if (action === 'delay') return { followUp: Date.now() + 72 * 3600_000 }
+        if (action !== 'selectMedia') return {}
         const job = row?.adaptations.find((j) => j.id === data.job && j.state === 'pending')
         if (!job) throw Error('請重新確認草案')
         const lines = job.content.split('\n')
@@ -440,19 +454,29 @@ function Desk() {
           3,
         )
         if (!chosen?.length) throw Error('裝置端模型不可用或缺少合適段落，保留原草案')
-        data.indices = chosen
+        return { indices: chosen }
       }
-      const info = await post<{
-        invite?: string
-        status: string
-        units: string
-        count: number
-        filename?: string
-        content: string
-      }>('message', command(action, (target as Row) ?? row, data), token)
+      const info = await write(
+        db.staff.name,
+        action,
+        (target as Row) ?? row,
+        data,
+        (request) =>
+          post<{
+            duplicate?: boolean
+            invite?: string
+            status: string
+            units: string
+            count: number
+            filename?: string
+            content: string
+          }>('message', request, token),
+        generate,
+      )
       if (info.invite) setInvite(info.invite)
       if (info.filename) download(info.filename, info.content)
-      if (action === 'simulation')
+      if (info.duplicate) setNotice('原操作已完成，已更新畫面')
+      else if (action === 'simulation')
         show(info.status + ' · ' + info.count + ' 票 · ' + info.units + ' 最小單位')
       else setNotice('已更新')
       await refresh(token, row)
