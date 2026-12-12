@@ -1,4 +1,4 @@
-import { generateKeyPairSync, verify, constants, createPublicKey } from 'node:crypto'
+import { generateKeyPairSync, verify, constants, createPrivateKey, createPublicKey } from 'node:crypto'
 import { Store, ensure, hour } from './store.ts'
 import { sha } from './proofs.ts'
 import { canonical } from './shared.ts'
@@ -19,7 +19,36 @@ export function publicIssuer(db: Store) {
   const { n, e, kty } = issuer(db)
   return { n, e, kty }
 }
+// In a split installation a missing key is a recovery error. Never bootstrap
+// a new signing identity or accept a combined demo store for either role.
+export function verifyIsolatedStore(db: Store, role: 'issuer' | 'editorial', pin: string) {
+  const storedRole = db.get('isolated-role')
+  ensure(!storedRole || storedRole === role, '隔離服務角色不符')
+  const raw = db.get('issuer')
+  ensure(raw, '缺少已核對的簽發金鑰')
+  const key = JSON.parse(raw) as import('node:crypto').JsonWebKey
+  const { n, e, kty } = key
+  const pub = { n, e, kty }
+  ensure(kty === 'RSA' && e === 'AQAB' && n?.length === 342 && sha(canonical(pub)) === pin, '簽發公鑰不符')
+  if (role === 'issuer') {
+    ensure(
+      key.d &&
+        !db.one('SELECT 1 FROM spent UNION ALL SELECT 1 FROM papers UNION ALL SELECT 1 FROM staff LIMIT 1'),
+      '簽發端資料不符',
+    )
+    const privateKey = createPrivateKey({ key, format: 'jwk' })
+    ensure(canonical(privateKey.export({ format: 'jwk' })) === canonical(key), '簽發私鑰格式不符')
+  } else {
+    ensure(
+      canonical(pub) === canonical(key) &&
+        !db.one('SELECT 1 FROM invites UNION ALL SELECT 1 FROM issue_receipts LIMIT 1'),
+      '收稿端含簽發資料',
+    )
+  }
+  return pub
+}
 export async function issue(db: Store, input: unknown) {
+  ensure(db.get('restored') !== 'hold', '復原尚未核對')
   const { issuerId, ...request } = requestSchema.parse(input)
   const error = '邀請碼無效、已用於其他請求或已過重試期限'
   const digest = sha(request.grant)
@@ -39,6 +68,7 @@ export async function issue(db: Store, input: unknown) {
   const key = await crypto.subtle.importKey('jwk', keyData, algorithm, true, ['sign'])
   const sig = await suite.blindSign(key, Buffer.from(request.blinded, 'base64'))
   db.tx(() => {
+    ensure(db.get('restored') !== 'hold', '復原尚未核對')
     ensure(db.get('issuer') === JSON.stringify(keyData), changed, 409)
     const at = db.clock()
     if (canRetry(at)) return

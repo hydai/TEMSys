@@ -4,7 +4,9 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { AddressInfo } from 'node:net'
 import type { TestContext } from 'node:test'
-import { publicIssuer } from '../../packages/issuer.ts'
+import { publicIssuer, verifyIsolatedStore } from '../../packages/issuer.ts'
+import { sha } from '../../packages/proofs.ts'
+import { canonical } from '../../packages/shared.ts'
 import { Store, secret } from '../../packages/store.ts'
 import { launcher, verifiedClient } from './client.ts'
 
@@ -43,10 +45,10 @@ export function scratch(t?: TestContext) {
   return dir
 }
 
-export async function fixture(t: TestContext) {
+export async function fixture(t: TestContext, restored?: { parent: string; issuerId: string }) {
   const files = verifiedClient(authorDir, pin)
   // Only this disposable test controller can inspect both stores.
-  const parent = scratch()
+  const parent = restored?.parent ?? scratch()
   const db = new Store(join(parent, 'editorial', 'data'))
   const children: ChildProcess[] = []
   const received: Receipt[] = []
@@ -65,11 +67,21 @@ export async function fixture(t: TestContext) {
       }),
     )
     db.close()
-    rmSync(parent, { force: true, recursive: true })
+    if (!restored) rmSync(parent, { force: true, recursive: true })
   })
   const authority = new Store(join(parent, 'issuer', 'data'))
   const { publicKey, grants } = (() => {
     try {
+      if (restored) {
+        if (db.get('restored') !== 'checked' || authority.get('restored') !== 'checked')
+          throw Error('復原尚未核對')
+        verifyIsolatedStore(db, 'editorial', restored.issuerId)
+        return {
+          publicKey: verifyIsolatedStore(authority, 'issuer', restored.issuerId),
+          grants: [] as string[],
+        }
+      }
+      authority.set('isolated-role', 'issuer')
       return {
         publicKey: publicIssuer(authority),
         grants: Array.from({ length: 4 }, () => authority.invite()),
@@ -78,12 +90,16 @@ export async function fixture(t: TestContext) {
       authority.close()
     }
   })()
-  db.set('issuer', JSON.stringify(publicKey))
-  db.manage('editor', 'editor', secret())
-  db.manage('reviewer', 'reviewer', secret())
+  if (!restored) {
+    db.set('isolated-role', 'editorial')
+    db.set('issuer', JSON.stringify(publicKey))
+    db.manage('editor', 'editor', secret())
+    db.manage('reviewer', 'reviewer', secret())
+  }
+  const issuerId = restored?.issuerId ?? sha(canonical(publicKey))
   async function start<T>(role: 'issuer' | 'editorial' | 'forwarder') {
     const relay = role === 'forwarder'
-    const child = fork(resolve('tests/relay', relay ? 'forwarder.ts' : 'service.ts'), [role], {
+    const child = fork(resolve('tests/relay', relay ? 'forwarder.ts' : 'service.ts'), [role, issuerId], {
       cwd: relay ? parent : join(parent, role),
       silent: true,
       env: { PATH: process.env.PATH, NODE_NO_WARNINGS: '1' },
@@ -126,6 +142,7 @@ export async function fixture(t: TestContext) {
   return {
     db,
     grants,
+    issuerId,
     origin,
     trust,
     flows,

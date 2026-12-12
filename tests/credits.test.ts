@@ -1,12 +1,20 @@
 import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { issue, publicIssuer, spend } from '../packages/issuer.ts'
+import { issue, publicIssuer, spend, verifyIsolatedStore } from '../packages/issuer.ts'
+import { canonical } from '../packages/shared.ts'
 import { prepareCredit, finishCredit, restorePacket } from '../packages/quota.ts'
 import { buildSite } from '../packages/publisher.ts'
 import { sha } from '../packages/proofs.ts'
-import { snapshot, recover } from '../packages/recovery.ts'
+import {
+  snapshot,
+  recover,
+  resume,
+  snapshotIssuer,
+  recoverIssuer,
+  resumeIssuer,
+} from '../packages/recovery.ts'
 import { Store, secret } from '../packages/store.ts'
 
 function fixture(t: TestContext) {
@@ -147,6 +155,56 @@ test('an encrypted checkpoint preserves a pending response without reviving its 
   await snapshot(db, file, password)
   recover(join(dir, 'recovered'), file, file + '.checkpoint', password)
   const recovered = open('recovered')
+  await assert.rejects(issue(recovered, pending.request), /復原尚未核對/)
+  resume(recovered)
   assert.equal(await issue(recovered, pending.request), sig)
   await assert.rejects(issue(recovered, (await prepareCredit(grant, issuer)).request), /其他請求/)
+})
+
+test('issuer recovery requires a separate pinned snapshot and a verified signing role', async (t) => {
+  const { db, dir, open, issuer, grant, set } = fixture(t)
+  const pin = sha(canonical(issuer))
+  const pass = secret()
+  const archive = join(dir, 'issuer.tem')
+  const target = join(dir, 'target')
+  const missing = open('empty')
+  assert.throws(() => verifyIsolatedStore(missing, 'issuer', pin), /缺少/)
+  assert.equal(missing.get('issuer'), undefined)
+  missing.set('issuer', JSON.stringify(issuer))
+  assert.throws(() => snapshotIssuer(missing, archive, pass, pin), /簽發端/)
+  assert.throws(() => verifyIsolatedStore(db, 'editorial', pin), /收稿端/)
+  missing.invite()
+  assert.throws(() => verifyIsolatedStore(missing, 'editorial', pin), /收稿端/)
+  const pending = await prepareCredit(grant, issuer)
+  const signature = await issue(db, pending.request)
+  db.set('PRIVATE_CANARY', secret())
+  db.challenge('author')
+  const point = { digest: snapshotIssuer(db, archive, pass, pin), issuerId: pin }
+  assert.throws(() => snapshotIssuer(db, archive, pass, pin))
+  assert.throws(() => recoverIssuer(target, archive, secret(), point))
+  assert.throws(() => recoverIssuer(target, archive, pass, { ...point, issuerId: '0'.repeat(64) }), /公鑰/)
+  const damaged = readFileSync(archive)
+  damaged[damaged.length - 1] ^= 1
+  writeFileSync(archive + '.bad', damaged)
+  assert.throws(() => recoverIssuer(target, archive + '.bad', pass, { ...point, digest: sha(damaged) }))
+  assert.ok(!existsSync(target))
+  // The restore and the retry must not move the original expiration.
+  const end = Date.UTC(2026, 11, 14)
+  set(end - 1)
+  recoverIssuer(target, archive, pass, point)
+  assert.throws(() => recoverIssuer(target, archive, pass, point), /覆蓋/)
+  const restored = open('target')
+  assert.equal(restored.get('PRIVATE_CANARY'), undefined)
+  assert.equal(restored.all('SELECT * FROM challenges').length, 0)
+  await assert.rejects(issue(restored, pending.request), /尚未核對/)
+  assert.throws(() => resume(restored), /不可啟動/)
+  assert.throws(() => resumeIssuer(restored, '0'.repeat(64)), /公鑰/)
+  restored.invite()
+  assert.throws(() => resumeIssuer(restored, pin), /異動/)
+  restored.run('DELETE FROM invites')
+  resumeIssuer(restored, pin)
+  assert.equal(await issue(restored, pending.request), signature)
+  set(end)
+  await assert.rejects(issue(restored, pending.request), /期限/)
+  assert.throws(() => resumeIssuer(restored, pin))
 })

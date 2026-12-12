@@ -16,9 +16,12 @@ import {
 } from './publisher.ts'
 import { sha } from './proofs.ts'
 import { canonical, randomID } from './shared.ts'
+import { verifyIsolatedStore } from './issuer.ts'
+import { z } from 'zod'
 
-const marker = Buffer.from('TEM1')
-function encrypt(data: Buffer, password: string) {
+const editorialMarker = Buffer.from('TEM1')
+const issuerMarker = Buffer.from('TEMI')
+function encrypt(data: Buffer, password: string, marker = editorialMarker) {
   ensure(password.length >= 16, '備份密碼不足 16 字元')
   const salt = randomBytes(16),
     iv = randomBytes(12)
@@ -27,8 +30,7 @@ function encrypt(data: Buffer, password: string) {
   const body = Buffer.concat([cipher.update(data), cipher.final()])
   return Buffer.concat([marker, salt, iv, cipher.getAuthTag(), body])
 }
-function decrypt(file: string, password: string) {
-  const bytes = readFileSync(file)
+function decrypt(bytes: Buffer, password: string, marker = editorialMarker) {
   ensure(bytes.subarray(0, 4).equals(marker), '無效的備份格式')
   const cipher = createDecipheriv(
     'aes-256-gcm',
@@ -118,11 +120,98 @@ export async function snapshot(db: Store, target: string, password: string) {
     rmSync(tmp, { recursive: true, force: true })
   }
 }
-export function recover(target: string, archive: string, latest: string, password: string) {
+export type IsolatedPoint = { issuerId: string; digest: string }
+
+// An isolated issuer owns no publication repository. Only copy signing
+// material and the two single-use ledgers, never the whole shared schema.
+const digest = z.string().regex(/^[a-f0-9]{64}$/)
+const issuerBackup = z.strictObject({
+  schema: z.literal('tem-issuer-v1'),
+  key: z.string(),
+  invites: z.array(z.strictObject({ digest })),
+  receipts: z.array(z.strictObject({ digest, expires: z.int().positive() })),
+})
+
+function issuerState(db: Store, issuerId: string) {
+  verifyIsolatedStore(db, 'issuer', issuerId)
+  return canonical(
+    issuerBackup.parse({
+      schema: 'tem-issuer-v1',
+      key: db.get('issuer'),
+      invites: db.all('SELECT digest FROM invites ORDER BY digest'),
+      receipts: db.all('SELECT digest,expires FROM issue_receipts ORDER BY digest'),
+    }),
+  )
+}
+
+export function snapshotIssuer(db: Store, target: string, password: string, issuerId: string) {
+  ensure(db.get('restored') !== 'hold', '復原尚未核對')
+  const data = db.tx(() => issuerState(db, issuerId))
+  const bytes = encrypt(Buffer.from(data), password, issuerMarker)
+  mkdirSync(dirname(target), { recursive: true })
+  db.tx(() => {
+    ensure(issuerState(db, issuerId) === data, '簽發資料異動，請重試')
+    writeFileSync(target, bytes, { mode: 0o600, flag: 'wx' })
+  })
+  return sha(bytes)
+}
+
+export function recoverIssuer(target: string, archive: string, password: string, point: IsolatedPoint) {
   ensure(!existsSync(target), '拒絕覆蓋現有執行環境')
-  const record = JSON.parse(decrypt(latest, password).toString())
-  ensure(sha(readFileSync(archive)) === record.digest, '備份與最新處置紀錄不符，停止復原')
-  const data = unzipSync(decrypt(archive, password))
+  const bytes = readFileSync(archive)
+  ensure(sha(bytes) === point.digest, '簽發備份與最新摘要不符')
+  const data = issuerBackup.parse(JSON.parse(decrypt(bytes, password, issuerMarker).toString()))
+  const tmp = mkdtempSync(resolve(dirname(target), 'restore-issuer-'))
+  try {
+    const db = new Store(tmp)
+    try {
+      db.tx(() => {
+        db.set('issuer', data.key)
+        verifyIsolatedStore(db, 'issuer', point.issuerId)
+        for (const item of data.invites) db.run('INSERT INTO invites VALUES(?)', item.digest)
+        for (const item of data.receipts)
+          db.run('INSERT INTO issue_receipts VALUES(?,?)', item.digest, item.expires)
+        db.set('isolated-role', 'issuer')
+        db.set('issuer-restore', sha(canonical(data)))
+        db.set('restored', 'hold')
+      })
+    } finally {
+      db.close()
+    }
+    renameSync(tmp, target)
+  } catch (e) {
+    rmSync(tmp, { recursive: true, force: true })
+    throw e
+  }
+}
+
+export function resumeIssuer(db: Store, issuerId: string) {
+  db.tx(() => {
+    ensure(
+      db.get('isolated-role') === 'issuer' && db.get('restored') === 'hold',
+      '此環境並未等待簽發端復原確認',
+    )
+    ensure(sha(issuerState(db, issuerId)) === db.get('issuer-restore'), '簽發復原資料異動')
+    db.run("DELETE FROM settings WHERE k='issuer-restore'")
+    db.set('restored', 'checked')
+  })
+}
+
+export function recover(
+  target: string,
+  archive: string,
+  latest: string,
+  password: string,
+  point?: IsolatedPoint,
+) {
+  ensure(!existsSync(target), '拒絕覆蓋現有執行環境')
+  const record = JSON.parse(decrypt(readFileSync(latest), password).toString())
+  const bytes = readFileSync(archive)
+  ensure(
+    sha(bytes) === record.digest && (!point || point.digest === record.digest),
+    '備份與最新處置紀錄不符，停止復原',
+  )
+  const data = unzipSync(decrypt(bytes, password))
   const tmp = mkdtempSync(resolve(dirname(target), 'restore-'))
   try {
     writeFileSync(join(tmp, 'journal.db'), data.db, { mode: 0o600 })
@@ -139,6 +228,8 @@ export function recover(target: string, archive: string, latest: string, passwor
     const db = new Store(tmp)
     try {
       ensure(record.fingerprint === sha(checkpoint(db)), '處置或權限不一致')
+      ensure(!db.get('isolated-role') || point, '隔離復原需要獨立保管的最新摘要')
+      if (point) verifyIsolatedStore(db, 'editorial', point.issuerId)
       // Older authenticated checkpoints only have the fingerprint and pack digest.
       ensure(
         record.quarantine === undefined || record.quarantine === quarantineStamp(db.db),
@@ -147,6 +238,7 @@ export function recover(target: string, archive: string, latest: string, passwor
       db.tx(() => {
         db.run('DELETE FROM sessions')
         db.run('DELETE FROM challenges')
+        if (point) db.set('isolated-role', 'editorial')
         db.set('worker', '0')
         db.set('restored', 'hold')
         db.run("UPDATE outbox SET state='pending',until_at=0 WHERE state='running'")
@@ -162,6 +254,7 @@ export function recover(target: string, archive: string, latest: string, passwor
   }
 }
 export function resume(db: Store) {
+  ensure(db.get('isolated-role') !== 'issuer', '簽發端不可啟動出版工作')
   ensure(db.get('restored') === 'hold', '此環境並未等待復原確認')
   verifyLibrary(db)
   buildSite(db)

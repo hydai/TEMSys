@@ -7,7 +7,8 @@ import { getRequestListener } from '@hono/node-server'
 import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { apiError, authorApi } from '../../apps/author-api.ts'
-import { Store } from '../../packages/store.ts'
+import { Store, ensure } from '../../packages/store.ts'
+import { verifyIsolatedStore } from '../../packages/issuer.ts'
 import { sha } from '../../packages/proofs.ts'
 import { canonical } from '../../packages/shared.ts'
 
@@ -16,6 +17,8 @@ if (!process.send || (role !== 'issuer' && role !== 'editorial')) throw Error('L
 process.umask(0o077)
 process.on('disconnect', () => process.exit())
 const db = new Store('data')
+ensure(db.get('restored') !== 'hold', '復原尚未核對')
+verifyIsolatedStore(db, role, process.argv[3])
 // Count identical successful responses only once in this process's timing probe.
 const issuedRequests = new Set<string>()
 const app = new Hono()
