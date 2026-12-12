@@ -440,6 +440,7 @@ function Desk() {
     [invite, setInvite] = useState(''),
     [status, filter] = useState('')
   const [token, auth] = useState(() => sessionStorage.getItem('tem.staff') ?? '')
+  const [selection, setSelection] = useState<AbortController | null>(null)
   const { task, alert, busy, setNotice } = useTask(clear)
   const { write, clearWrites } = useWrites()
   const replies = useReplyDrafts(row?.id)
@@ -549,13 +550,21 @@ function Desk() {
         const job = row?.adaptations.find((j) => j.id === data.job && j.state === 'pending')
         if (!job) throw Error('請重新確認草案')
         const lines = job.content.split('\n')
-        const chosen = await selectSources(
-          'Choose the most useful passages to explain ' + lines[0],
-          lines.slice(1),
-          3,
-        )
-        if (!chosen?.length) throw Error('裝置端模型不可用或缺少合適段落，保留原草案')
-        return { indices: chosen }
+        const controller = new AbortController()
+        setSelection(controller)
+        try {
+          const chosen = await selectSources(
+            'Choose the most useful passages to explain ' + lines[0],
+            lines.slice(1),
+            3,
+            controller.signal,
+          )
+          if (controller.signal.aborted) throw Error('已取消選段，保留原草案')
+          if (!chosen?.length) throw Error('裝置端模型不可用或缺少合適段落，保留原草案')
+          return { indices: chosen }
+        } finally {
+          setSelection(null)
+        }
       }
       const info = await write(
         db.staff.name,
@@ -662,7 +671,14 @@ function Desk() {
         </>
       }
     >
-      {alert}
+      {selection ? (
+        <div className="toast" role="status">
+          裝置端 AI 選段中…
+          <button onClick={() => selection.abort()}>取消選段</button>
+        </div>
+      ) : (
+        alert
+      )}
       <div className="heading">
         <div>
           {row ? (

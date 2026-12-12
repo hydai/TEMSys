@@ -209,7 +209,7 @@ async function checkReplyDraft(page: Page) {
   assert.equal(await reply.inputValue(), '切換後繼續撰寫')
   await reply.clear()
 }
-async function cancelDeviceSearch(page: Page) {
+async function stallDeviceModel(page: Page) {
   await page.evaluate(() => {
     Object.defineProperty(globalThis, 'LanguageModel', {
       configurable: true,
@@ -228,6 +228,35 @@ async function cancelDeviceSearch(page: Page) {
       },
     })
   })
+}
+async function cancelMediaSelection(page: Page) {
+  await stallDeviceModel(page)
+  const draft = page.locator('details').filter({ hasText: '官方內容工作' }).locator('pre')
+  await draft.waitFor()
+  const before = await draft.innerText()
+  let writes = 0
+  const observe = (req: import('playwright').Request) => {
+    if (req.url().endsWith('/api/message') && req.postDataJSON().action === 'selectMedia') writes++
+  }
+  page.on('request', observe)
+  await click(page, '使用裝置端 AI 選段')
+  await page.locator('body[data-model="waiting"]').waitFor()
+  await click(page, '取消選段')
+  await visible(page, '已取消選段，保留原草案')
+  assert.equal(await page.locator('body').getAttribute('data-model'), 'finished')
+  assert.ok(await button(page, '登出').isEnabled())
+  assert.ok(await button(page, '稿件清單').isEnabled())
+  await page.evaluate(() => document.dispatchEvent(new Event('finish-model')))
+  const refreshed = page.waitForResponse('**/api/message')
+  await click(page, '更新')
+  await refreshed
+  await page.locator('.toast').waitFor({ state: 'hidden' })
+  assert.equal(await draft.innerText(), before)
+  assert.equal(writes, 0)
+  page.off('request', observe)
+}
+async function cancelDeviceSearch(page: Page) {
+  await stallDeviceModel(page)
   const answers = page.locator('#answers')
   const saved = await answers.innerText()
   const query = page.getByLabel('搜尋專欄')
@@ -678,6 +707,7 @@ try {
   assert.equal(await simulation.count(), 0)
   await editor.getByText('官方內容工作', { exact: true }).click()
   await click(editor, '建立動畫草案')
+  await cancelMediaSelection(editor)
   editor.on('dialog', (d) => d.accept())
   await click(editor, '核准本機草案')
   const exported = editor.waitForEvent('download')

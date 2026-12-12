@@ -135,6 +135,8 @@ test('device selector releases superseded sessions even when the prompt never se
   await flush()
   assert.equal(created, 1)
   late.abort()
+  // The caller can resume even if session creation never honors cancellation.
+  assert.equal(await Promise.race([delayed, flush()]), null)
   start()
   await flush()
   assert.equal(destroyed, 1)
@@ -156,6 +158,11 @@ test('device selector releases superseded sessions even when the prompt never se
   await flush()
   assert.equal(created, 4)
   assert.equal(await result, null)
+  source.LanguageModel = { availability: () => new Promise(() => {}) }
+  const stalled = new AbortController()
+  const availability = select(stalled)
+  stalled.abort()
+  assert.equal(await Promise.race([availability, flush()]), null)
 })
 
 test('device selector skips downloads and accepts only valid indices into approved text', async (t) => {
