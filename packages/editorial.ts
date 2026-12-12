@@ -38,8 +38,8 @@ type Writer = { key: string }
 type Actor = Writer | Staff
 const actorName = (a: Actor) => ('key' in a ? 'author' : a.name)
 const author = (a: Actor): a is Writer => 'key' in a
-export const access = (s: Staff, r: Row) =>
-  s.active &&
+export const access = (s: Staff | undefined, r: Row) =>
+  !!s?.active &&
   ((s.role === 'editor' && r.editor === s.name) || (s.role === 'reviewer' && r.reviewers.includes(s.name)))
 const finished = (status: Status) => ['Rejected', 'Withdrawn', 'Retracted'].includes(status)
 const anchorSchema = z.strictObject({
@@ -76,7 +76,7 @@ export function overview(db: Store, s: Staff) {
         "SELECT id,message,due FROM outbox WHERE dest=? AND state='done' ORDER BY due DESC LIMIT 80",
         s.name,
       )
-      .filter((n) => rows.some((r) => r.id === n.id)),
+      .filter((n) => rows.some((r) => r.id === n.id && access(s, r))),
   }
 }
 function view(r: Row, a: Actor) {

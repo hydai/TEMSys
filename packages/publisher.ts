@@ -30,7 +30,7 @@ import {
 } from './archive.ts'
 import { canonical, eligibility, randomID, releaseMessage, signatureSchema, type Row } from './shared.ts'
 import { pack, keypair, sha, signed, valid } from './proofs.ts'
-import { notify } from './editorial.ts'
+import { access, notify } from './editorial.ts'
 import { royaltyTitle } from './royalty.ts'
 
 export const here = (db: Store) => resolve(db.dir, 'library')
@@ -675,8 +675,7 @@ function deliver(db: Store, job: Job) {
   } else if (dest === 'mirror') mirrorLocked(db)
   else if (
     !r ||
-    !db.user(dest) ||
-    (!r.reviewers.includes(dest) && r.editor !== dest) ||
+    !access(db.user(dest), r) ||
     (k.startsWith('decision/') && !k.startsWith(['decision', r.status, r.id, ''].join('/'))) ||
     (k.startsWith(r.id + '/') && job.message === '已排入出版' && r.status !== 'Scheduled') ||
     (k.startsWith('follow/') && (!needsFollowUp(r, db.clock()) || k !== followKey(r) || dest !== r.editor))
