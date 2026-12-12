@@ -39,9 +39,9 @@ import {
   type Medium,
 } from '../packages/shared.ts'
 import { createKit, send, signature, download, decrypt, encrypt, type Kit } from './keys.ts'
-import { redeem, type Credit } from '../packages/quota.ts'
+import { CreditPanel, type Quota } from './credit.tsx'
+import type { Credit } from '../packages/quota.ts'
 import {
-  post,
   Field,
   Shell,
   Checks,
@@ -126,10 +126,12 @@ function Author() {
     if (!Array.isArray(value)) throw Error('無法取得詞典，請稍後重試')
     if (!controller.signal.aborted) setTerms(value)
   }
+  // Obtaining a credit alone must not contact the editorial service.
+  const writing = !!drafts.new
   useEffect(() => {
-    refreshTerms().catch(() => {})
+    if (row || writing) refreshTerms().catch(() => {})
     return () => glossary.current?.abort()
-  }, [row, edit])
+  }, [row, edit, writing])
   // Keep drafts in this tab only. Reading or replying can advance row.version
   // without changing the manuscript revision the local edits were based on.
   const draftKey = row ? row.id + '/' + (edit ?? row.revision.seq) : 'new'
@@ -146,7 +148,7 @@ function Author() {
     [restorePassword, unlock] = useState(''),
     [recoveryPassword, setRecoveryPassword] = useState(''),
     [publicationPassword, setPublicationPassword] = useState(''),
-    [invite, code] = useState(''),
+    [quota, setQuota] = useState<Quota>({ grant: '' }),
     [rights, choose] = useState(''),
     [permissions, permit] = useState<Medium[]>([])
   const [attest, attested] = useState(false),
@@ -171,10 +173,12 @@ function Author() {
     })
     toggle(null)
   }
-  const credit = useRef<Credit | null>(null)
-  function consumeSubmission() {
-    credit.current = null
-    code('')
+  const credit = 'credit' in quota ? quota.credit : null
+  // Reconciling a lost submit receipt must not discard a different credit
+  // imported in the meantime. Don't keep discarded bearer tokens alive.
+  const unconfirmed = useRef(new WeakSet<Credit>())
+  function consumeSubmission(clearCredit: boolean) {
+    if (clearCredit) setQuota({ grant: '' })
     saveKit(null)
     confirm(false)
     attested(false)
@@ -258,31 +262,28 @@ function Author() {
       if (output.unused) throw Error('請移除未引用的附件')
       if (!attest) throw Error('請先確認稿件已移除身分資訊')
       if (!kit) throw Error('請先下載復原包')
-      if (!row && (!ready || !invite)) throw Error('請確認復原包與一次性投稿額度')
-      if (!row && !credit.current) {
-        const issuer = await fetch('/api/issuer', { cache: 'no-store', credentials: 'omit' }).then((r) =>
-          r.json(),
-        )
-        credit.current = await redeem(
-          invite,
-          issuer,
-          async (req) => (await post<{ signature: string }>('issue', req)).signature,
-        )
-      }
+      if (!row && (!ready || !credit)) throw Error('請確認復原包並先領取投稿額度')
       if (stale) throw Error('請核對最新稿版後再送回修訂')
       await write(
         kit.key,
         row ? 'revise' : 'submit',
         row ?? { id: kit.id, version: 0 },
-        row ? { draft, seq: edit } : { invite: credit.current, draft },
-        (request) => send(kit, request),
+        row ? { draft, seq: edit } : { invite: credit, draft },
+        async (request) => {
+          try {
+            return await send(kit, request)
+          } catch (error) {
+            if (!row && credit && error instanceof UnconfirmedWrite) unconfirmed.current.add(credit)
+            throw error
+          }
+        },
       )
       // Acknowledgement ends the write. Status reads have their own retry
       // path and cannot spend a second credit or resubmit a revision.
       const accepted = { kit, message: row ? '新版已送回' : '已收件，請保留復原包' }
       acknowledge(accepted)
       discard()
-      if (!row) consumeSubmission()
+      if (!row) consumeSubmission(true)
       await readReceipt(accepted)
     })
   const tools = (
@@ -306,7 +307,7 @@ function Author() {
             modeSet('撰寫')
           }}
         >
-          {drafts.new || newKit || invite ? '回到未送出的新稿' : '另寫新稿'}
+          {drafts.new || newKit || !('grant' in quota) || quota.grant ? '回到未送出的新稿' : '另寫新稿'}
         </button>
       )}
     </>
@@ -330,7 +331,8 @@ function Author() {
             await refresh(restored)
             // A successful manual read can also reconcile an ambiguous submit.
             // Keep any edits made since then, but never reuse its spent key.
-            if (newKit?.id === restored.id && newKit.key === restored.key) consumeSubmission()
+            if (newKit?.id === restored.id && newKit.key === restored.key)
+              consumeSubmission(!!credit && unconfirmed.current.has(credit))
           })
         }
       >
@@ -790,6 +792,7 @@ function Author() {
           </div>
         </section>
         <aside className="rail">
+          {!row && <CreditPanel quota={quota} setQuota={setQuota} task={task} />}
           <section className="card">
             <h2>
               <PenLine /> 投稿設定
@@ -880,15 +883,6 @@ function Author() {
                       <input type="checkbox" checked={ready} onChange={(e) => confirm(e.target.checked)} />{' '}
                       已保存復原包及密碼
                     </label>
-                    <Field label="一次性投稿額度">
-                      <input
-                        value={invite}
-                        onChange={(e) => {
-                          credit.current = null
-                          code(e.target.value.trim())
-                        }}
-                      />
-                    </Field>
                   </>
                 )}
               </>
@@ -927,7 +921,11 @@ function Author() {
                 )}
               </>
             )}
-            <button className="primary wide" disabled={busy || !kit || stale} onClick={submit}>
+            <button
+              className="primary wide"
+              disabled={busy || !kit || (!row && !credit) || stale}
+              onClick={submit}
+            >
               {row ? '送回修訂' : '送出投稿'}
               <ArrowRight />
             </button>
