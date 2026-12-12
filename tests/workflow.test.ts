@@ -231,7 +231,7 @@ test('technical review, internal discussions, delayed reminders and stale writer
   assert.equal(locate('abc', anchor), null)
 })
 test('authorized release recovers Git write, independent build, consent, correction, retraction and old jobs', async (t) => {
-  const { db, dir, tmp, row, run, author, draft, submit, assign, approve, schedule, consent } =
+  const { db, dir, tmp, row, run, author, draft, submit, assign, approve, schedule, consent, tick } =
     await fixture(t)
   buildSite(db)
   const data = PNG.sync.write(new PNG({ width: 1, height: 1 })).toString('base64')
@@ -252,6 +252,7 @@ test('authorized release recovers Git write, independent build, consent, correct
   schedule()
   due(db)
   assert.throws(() => run(author, 'withdraw'))
+  tick(23 * hour) // Dec 12 23:00 UTC is Dec 13 07:00 in Taipei.
   const first = publish(db, row())
   work(db)
   assert.equal(row().status, 'Published')
@@ -273,6 +274,8 @@ test('authorized release recovers Git write, independent build, consent, correct
   execFileSync(process.execPath, ['reader/rebuild.mjs', ...trusted, out], { cwd: clone })
   const page = join('read', row().article, 'index.html')
   const html = readFileSync(join(out, page), 'utf8')
+  assert.match(html, /2026-12-13/)
+  assert.match(readFileSync(join(out, 'feed.xml'), 'utf8'), /12 Dec 2026 23:00:00 GMT/)
   assert.match(html, /katex/)
   assert.match(html, /shiki/)
   assert.match(html, /image-1.png/)
@@ -306,7 +309,7 @@ test('authorized release recovers Git write, independent build, consent, correct
   work(db)
   db.enqueue('stale', row().id, 'site', 'old')
   work(db)
-  assert.match(readFileSync(join(dir, 'site', page), 'utf8'), /已撤稿/)
+  assert.match(readFileSync(join(dir, 'site', page), 'utf8'), /已撤稿.*2026-12-13/)
   assert.equal(inspect(here(db), trusted).editions.length, 0)
   assert.equal(readFileSync(join(dir, 'site', 'search.json'), 'utf8').includes('更正標題'), false)
 })

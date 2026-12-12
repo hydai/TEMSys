@@ -4,7 +4,8 @@ const input = document.querySelector('#search'),
   answers = document.querySelector('#answers')
 const clear = document.querySelector('#clear'),
   useAI = document.querySelector('#local-ai')
-const rows = document.querySelectorAll('[data-id]')
+const entries = document.querySelector('#entries')
+const rows = entries.getElementsByClassName('entry')
 const terms = new Intl.Segmenter('zh-TW', { granularity: 'word' })
 let data = window.temData,
   prior = '',
@@ -23,6 +24,31 @@ async function current() {
 function same(a, b) {
   return a.index.length === b.index.length && a.index.every((e, i) => e.root === b.index[i].root)
 }
+function updateCatalog(fresh) {
+  const changed = !same(data, fresh)
+  data = fresh
+  if (!changed) return false
+  reset()
+  const links = fresh.index.map((e) => {
+    const link = document.createElement('a')
+    link.href = 'read/' + encodeURIComponent(e.id) + '/index.html'
+    link.dataset.id = e.id
+    link.className = 'entry'
+    const label = document.createElement('span')
+    label.className = 'eyebrow'
+    label.textContent = e.date + '　·　' + e.tags.join(' / ')
+    const title = document.createElement('h2')
+    title.textContent = e.title
+    const byline = document.createElement('span')
+    byline.textContent = e.byline + '　↗'
+    link.append(label, title, byline)
+    return link
+  })
+  entries.replaceChildren(...links)
+  if (!links.length) entries.textContent = '還沒有已出刊的文章。'
+  document.querySelector('.list-title span').textContent = links.length + ' 篇'
+  return true
+}
 async function search(ask) {
   const version = ++generation
   const q = input.value.toLowerCase().trim()
@@ -34,8 +60,7 @@ async function search(ask) {
   if (ask) {
     const fresh = await current()
     if (version !== generation) return
-    if (!same(data, fresh)) reset()
-    data = fresh
+    updateCatalog(fresh)
   }
   const { index, glossary } = data
   const words = new Set(
@@ -80,12 +105,12 @@ async function search(ask) {
       4,
     ).catch(() => null)
     if (version !== generation) return
-    if (!same(data, await current())) {
-      reset()
+    const fresh = await current()
+    if (version !== generation) return
+    if (updateCatalog(fresh)) {
       answers.textContent = '文章狀態已變更，請重新搜尋。'
       return
     }
-    if (version !== generation) return
     if (chosen) {
       matches = chosen.map((i) => options[i])
       note.textContent = '裝置端 AI 選文 · 請核對原文'

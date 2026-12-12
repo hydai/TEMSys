@@ -20,7 +20,13 @@ function write(file: string, data: string | Uint8Array) {
 const live = editions
   .filter((e) => e.entry.root === e.item.entries.at(-1)?.root)
   .sort((a, b) => b.entry.at - a.entry.at)
-const date = (t: number) => new Date(t).toISOString().slice(0, 10)
+const taipei = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Taipei',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+})
+const date = (t: number) => taipei.format(t)
 const articleURL = (e: Edition) => 'read/' + e.item.article + '/'
 function page(title: string, p: string, content: string, lang = 'zh-TW') {
   return (
@@ -72,6 +78,8 @@ write('source.zip', zipSync(sourceFiles))
 const index: {
   id: string
   title: string
+  byline: string
+  date: string
   number: number
   root: string
   paragraphs: ReturnType<typeof passages>
@@ -138,6 +146,8 @@ for (const e of editions) {
     index.push({
       id: item.article,
       title: d.title,
+      byline: d.byline,
+      date: when,
       number: entry.number,
       root: entry.root,
       tags: d.tags,
@@ -192,7 +202,8 @@ write(
       '</div><script src="search-data.js"></script><script src="reader/search.js" defer></script>',
   ),
 )
-const searchData = JSON.stringify({ index, glossary })
+const byId = new Map(index.map((e) => [e.id, e]))
+const searchData = JSON.stringify({ index: live.map((e) => byId.get(e.item.article)!), glossary })
 write('search.json', searchData)
 write('search-data.js', 'window.temData=' + searchData)
 write(

@@ -17,7 +17,6 @@ import {
   keySchema,
   locate,
   media,
-  normalize,
   policy,
   randomID,
   roles,
@@ -134,12 +133,11 @@ export function revision(
   previous: string | null,
   number: number,
 ): Revision {
-  d.markdown = normalize(d.markdown)
-  ensure(!render(d).missing, '圖片或替代文字缺漏', 422)
-  for (const asset of d.assets) {
-    ensure(d.markdown.includes('assets/' + asset.name), '請移除未引用的附件', 422)
-    validatePNG(asset.data)
-  }
+  d = { ...d, markdown: draftSchema.shape.markdown.parse(d.markdown) }
+  const output = render(d)
+  ensure(!output.missing, '圖片或替代文字缺漏', 422)
+  ensure(!output.unused, '請移除未引用的附件', 422)
+  for (const asset of d.assets) validatePNG(asset.data)
   return { ...d, seq, number, previous, root: pack(article, d, number, previous).root, created: now }
 }
 function cancelCorrection(r: Row) {

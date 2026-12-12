@@ -223,6 +223,29 @@ try {
   )
   assert.ok(!(await reader.locator('.katex-html').innerText()).includes('parallel'))
   await reader.screenshot({ path: screens + '/reader.png', fullPage: true })
+  const catalog = await newPage(2)
+  const live = await fetch(root(2) + '/search.json').then((r) => r.json())
+  const first = live.index[0]
+  assert.ok(first.date && first.byline)
+  const next = { ...first, id: 'a'.repeat(32), root: 'b'.repeat(64), title: '新文章', byline: '新作者' }
+  const corrected = { ...first, root: 'c'.repeat(64), title: '更正後', number: 2 }
+  await catalog.route('**/search.json', (route) => route.fulfill({ json: live }))
+  const refreshList = async (expected: string) => {
+    await catalog.getByLabel('搜尋專欄').fill('雜湊')
+    await click(catalog, '找出相關段落')
+    await visible(catalog, expected)
+    await click(catalog, '清除問答')
+  }
+  live.index = [next, corrected]
+  await refreshList('2 篇')
+  assert.deepEqual(await catalog.locator('.entry h2').allTextContents(), ['新文章', '更正後'])
+  live.index = [next]
+  await refreshList('1 篇')
+  assert.deepEqual(await catalog.locator('.entry h2').allTextContents(), ['新文章'])
+  live.index = []
+  await refreshList('0 篇')
+  assert.equal(await catalog.locator('.entry').count(), 0)
+  await visible(catalog, '還沒有已出刊的文章。')
   const mobile = await newPage(0, 390)
   await visible(mobile, '投稿設定')
   await mobile.screenshot({ path: screens + '/mobile.png', fullPage: true })

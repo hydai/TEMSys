@@ -51,7 +51,7 @@ const md: InstanceType<typeof MarkdownIt> = new MarkdownIt({
     logger: () => 'ignore' as const,
   })
 export const escape = (v: string) => md.utils.escapeHtml(v)
-type Env = { draft: Draft; missing: boolean; publicPath: string; links: Set<string> }
+type Env = { draft: Draft; missing: boolean; publicPath: string; links: Set<string>; images: Set<string> }
 md.renderer.rules.image = (tokens, i, _o, ctx) => {
   const env = ctx as Env
   const t = tokens[i],
@@ -61,6 +61,7 @@ md.renderer.rules.image = (tokens, i, _o, ctx) => {
     env.missing = true
     return '<em>圖片必須附在本稿並有替代文字</em>'
   }
+  env.images.add(asset.name)
   return (
     '<img alt="' +
     escape(t.content) +
@@ -78,16 +79,27 @@ md.renderer.rules.link_open = (tokens, i, _o, ctx) => {
     ? '<a rel="noreferrer noopener" href="' + escape(url) + '">'
     : '<a title="' + escape(url) + '">'
 }
-export function render(draft: Draft, publicPath = '') {
-  const env = { draft, publicPath, missing: false, links: new Set<string>() }
-  const tokens = md.parse(draft.markdown, env)
+// Assign anchors in the parse pipeline so md.render runs KaTeX's per-document cleanup.
+md.core.ruler.push('tem_passages', ({ tokens }) => {
   let passage = 0
   for (const t of tokens) {
-    if (!t.hidden && ['paragraph_open', 'heading_open', 'list_item_open', 'table_open'].includes(t.type))
+    if (t.hidden) continue
+    if (['paragraph_open', 'heading_open', 'list_item_open', 'table_open'].includes(t.type))
       t.attrSet('id', 'passage-' + ++passage)
+    if (t.type === 'fence' || t.type === 'code_block') t.meta = { ...t.meta, passage: 'passage-' + ++passage }
   }
-  const html = md.renderer.render(tokens, md.options, env)
-  return { html, missing: env.missing, links: [...env.links] }
+})
+// A highlighter returning its own <pre> bypasses MarkdownIt's token attributes.
+for (const type of ['fence', 'code_block']) {
+  const block = md.renderer.rules[type]!
+  md.renderer.rules[type] = (tokens, i, options, env, renderer) =>
+    '<div id="' + tokens[i].meta!.passage + '">' + block(tokens, i, options, env, renderer) + '</div>'
+}
+export function render(draft: Draft, publicPath = '') {
+  const env: Env = { draft, publicPath, missing: false, links: new Set(), images: new Set() }
+  const html = md.render(draft.markdown, env)
+  const unused = draft.assets.some((asset) => !env.images.has(asset.name))
+  return { html, missing: env.missing, unused, links: [...env.links] }
 }
 export function lint(d: Draft, terms: Term[]) {
   const results: { line: number; rule: string; detail: string }[] = []

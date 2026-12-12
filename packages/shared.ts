@@ -25,7 +25,7 @@ export const license = 'CC-BY-SA-4.0'
 export const licenseURL = 'https://creativecommons.org/licenses/by-sa/4.0/deed.zh-hant'
 export const policy = 'tem-consent-1'
 export const personal =
-  /[\w.+-]+@[\w.-]+\.[a-z]{2,}|\b0x[a-f\d]{40}\b|-----BEGIN [\w ]*PRIVATE KEY-----|(?:\/Users\/|\/home\/|[a-z]:\\Users\\)[^/\s\\]+/i
+  /[\w.+-]@[\w.-]+\.[a-z]{2,}|\b0x[a-f\d]{40}\b|-----BEGIN [\w ]*PRIVATE KEY-----|(?:\/Users\/|\/home\/|[a-z]:\\Users\\)[^/\s\\]+/i
 export const id = z.string().regex(/^[a-f0-9]{32}$/)
 export const text = (max = 2000) =>
   z
@@ -51,7 +51,8 @@ export const draftSchema = z
     language: z.enum(['zh-TW', 'en', 'ja', 'other']),
     markdown: z
       .string()
-      .max(120000)
+      .transform(normalize)
+      .pipe(z.string().max(120000))
       .refine((x) => Boolean(x.trim()) && !personal.test(x) && !x.includes('\0')),
     ai: z.enum(aiLevels),
     explanation: optionalText(500),
@@ -182,7 +183,7 @@ export const hex = (b: Uint8Array) =>
     .join('')
 export const randomID = () => hex(crypto.getRandomValues(new Uint8Array(16)))
 export function normalize(md: string) {
-  const s = md.replace(/^\ufeff/, '').replace(/\r\n?/g, '\n')
+  const s = md.replace(/^\ufeff+/, '').replace(/\r\n?/g, '\n')
   return s.endsWith('\n') ? s : s + '\n'
 }
 export function authorization(key: string, nonce: string, expires: number, request: Action) {
