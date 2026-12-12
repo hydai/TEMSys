@@ -8,9 +8,11 @@ const entries = document.querySelector('#entries')
 const rows = entries.getElementsByClassName('entry')
 const terms = new Intl.Segmenter('zh-TW', { granularity: 'word' })
 let data,
+  pending,
   prior = '',
   generation = 0
 function reset() {
+  pending = undefined
   prior = ''
   answers.replaceChildren()
   clear.hidden = true
@@ -108,6 +110,7 @@ async function search(ask, version) {
   const note = document.createElement('small')
   answers.append(note)
   if (useAI.checked && all.length) {
+    pending = { question, note }
     note.textContent = '正在核對本機模型…'
     const options = (matches.length ? matches : all).slice(0, 12)
     const chosen = await selectSources(
@@ -118,6 +121,7 @@ async function search(ask, version) {
     if (version !== generation) return
     const fresh = await current()
     if (version !== generation) return
+    pending = undefined
     if (updateCatalog(fresh)) {
       answers.textContent = '文章狀態已變更，請重新搜尋。'
       return
@@ -153,6 +157,13 @@ function requestSearch(ask, delay = 0) {
   // Invalidate in-flight reads immediately, including while typing is debounced.
   const version = ++generation
   clearTimeout(timer)
+  // A model may never settle. Remove just its unfinished turn immediately.
+  if (pending) {
+    pending.question.remove()
+    pending.note.remove()
+    pending = undefined
+    clear.hidden = !answers.childElementCount
+  }
   const run = () =>
     search(ask, version).catch(() => {
       if (version !== generation) return
