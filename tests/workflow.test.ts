@@ -1671,6 +1671,38 @@ test('internal events do not collide or change the author version', async (t) =>
   assert.equal(notices.filter((n) => n.message.includes('審查結論')).length, 2)
 })
 
+test('only the latest review round reaches staff after the worker misses two revisions', async (t) => {
+  const { db, submit, assign, run, author, draft, users, row } = await fixture(t)
+  submit()
+  assign()
+  for (const seq of [1, 2]) {
+    run('referee', 'comment', { body: '請說明', internal: false, required: true, anchor: null })
+    const thread = row().threads.at(-1)!.id
+    run('editor', 'return')
+    run(author, 'reply', { thread, body: '已說明' })
+    run(author, 'revise', { seq, draft: { ...draft, title: '修訂稿' + seq } })
+    assign()
+    run('referee', 'resolve', { thread })
+  }
+  run(author, 'term', termFixture)
+  // Simulate a retry already claimed by a worker before the next revision.
+  const stale = db.run(
+    "UPDATE outbox SET state='running',until_at=0 WHERE dest='referee' AND message='已送回新版' AND state='cancelled'",
+  )
+  assert.equal(stale.changes, 1)
+  work(db)
+  for (const name of ['editor', 'referee']) {
+    const notices = overview(db, db.session(users[name])).notifications
+    assert.equal(notices.filter((n) => n.message === '已送回新版').length, 1)
+    assert.equal(notices.filter((n) => n.message === '請處理修訂建議').length, 0)
+    assert.equal(notices.filter((n) => n.message === '討論已結案').length, 1)
+    assert.ok(
+      db.one("SELECT 1 FROM outbox WHERE dest=? AND state='cancelled' AND message='已送回新版'", name),
+    )
+  }
+  assert.equal(row().inbox.filter((n) => n.message === '已送回新版').length, 2)
+})
+
 test('effective decisions survive unrelated writes without reviving superseded schedules', async (t) => {
   const { db, row, users, submit, assign, approve, consent, tick, run, author } = await fixture(t)
   submit()

@@ -233,26 +233,48 @@ function create(db: Store, a: Writer, b: Action) {
   return r
 }
 
+const reviewActions = new Set([
+  'assign',
+  'comment',
+  'reply',
+  'resolve',
+  'reopen',
+  'return',
+  'revise',
+  'vote',
+  'correct',
+])
+export const reviewPrefix = (r: Row) => 'review/' + r.revision.seq + '/' + r.id + '/'
 export function notify(db: Store, r: Row, msg: string, internal = false, action = '') {
   const now = db.clock()
   if (!internal) r.inbox.unshift({ at: now, message: msg })
   // An accepted operation is executed only once. Private events may share the
   // public version and message, but each still needs its own delivery.
   const event = internal ? randomID() : sha(msg)
-  const prefix = ['accept', 'consent', 'schedule', 'publish', 'retract'].includes(action)
-    ? 'decision/' + r.status + '/'
-    : ''
+  const decision = ['accept', 'consent', 'schedule', 'publish', 'retract'].includes(action)
+  const prefix = reviewActions.has(action)
+    ? reviewPrefix(r)
+    : decision
+      ? 'decision/' + r.status + '/' + r.id + '/'
+      : r.id + '/'
   // Supersede the previous decision at the transition, including a second
   // consent or a new schedule in the same state. Other edits leave it active.
-  if (prefix)
+  if (decision)
     db.run(
       `UPDATE outbox SET state='cancelled' WHERE id=? AND state IN ('pending','running','failed')
        AND (k LIKE 'decision/%' OR (k LIKE ? AND message='已排入出版'))`,
       r.id,
       r.id + '/%',
     )
+  if (action === 'revise')
+    db.run(
+      `UPDATE outbox SET state='cancelled' WHERE id=? AND state IN ('pending','running','failed')
+       AND (k LIKE 'review/%' OR (k LIKE ? AND message='已送回新版'))`,
+      r.id,
+      r.id + '/%',
+    )
   for (const dest of [r.editor, ...r.reviewers]) {
-    db.enqueue(prefix + [r.id, r.version, dest, event].join('/'), r.id, dest, msg)
+    db.enqueue(prefix + [r.version, dest, event].join('/'), r.id, dest, msg)
   }
 }
 
