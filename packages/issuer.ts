@@ -1,9 +1,9 @@
 import { generateKeyPairSync, verify, constants, createPublicKey } from 'node:crypto'
-import { z } from 'zod'
-import { Store, ensure } from './store.ts'
+import { Store, ensure, hour } from './store.ts'
 import { sha } from './proofs.ts'
-import { keySchema } from './shared.ts'
-import { algorithm, protocol, suite, type Credit } from './quota.ts'
+import { canonical } from './shared.ts'
+import { algorithm, protocol, suite, requestSchema, type Credit } from './quota.ts'
+export { creditSchema } from './quota.ts'
 
 function issuer(db: Store) {
   if (!db.get('issuer'))
@@ -20,17 +20,32 @@ export function publicIssuer(db: Store) {
   return { n, e, kty }
 }
 export async function issue(db: Store, input: unknown) {
-  const request = z.strictObject({ grant: keySchema, blinded: z.base64().length(344) }).parse(input)
+  const request = requestSchema.parse(input)
+  const error = '邀請碼無效、已用於其他請求或已過重試期限'
   const digest = sha(request.grant)
-  const bytes = Buffer.from(request.blinded, 'base64')
-  ensure(bytes.length === 256 && db.one('SELECT 1 FROM invites WHERE digest=?', digest), '額度無效或已兌換')
-  const key = await crypto.subtle.importKey('jwk', issuer(db), algorithm, true, ['sign'])
-  const sig = await suite.blindSign(key, bytes)
-  // A second request racing the first never receives a second signature.
-  ensure(db.run('DELETE FROM invites WHERE digest=?', digest).changes, '額度無效或已兌換')
+  const keyData = issuer(db)
+  const { n, e, kty } = keyData
+  const receipt = sha(canonical({ service: 'tem-issue-retry-v1', issuer: { n, e, kty }, request }))
+  const canRetry = (now: number) =>
+    db.one('SELECT 1 FROM issue_receipts WHERE digest=? AND expires>?', receipt, now)
+  const now = db.clock()
+  db.run('DELETE FROM issue_receipts WHERE expires<=?', now)
+  ensure(db.one('SELECT 1 FROM invites WHERE digest=?', digest) || canRetry(now), error)
+  // All randomness is on the client. Signing the same blinded bytes under
+  // the same key recovers the same response without storing the signature.
+  const key = await crypto.subtle.importKey('jwk', keyData, algorithm, true, ['sign'])
+  const sig = await suite.blindSign(key, Buffer.from(request.blinded, 'base64'))
+  db.tx(() => {
+    ensure(db.get('issuer') === JSON.stringify(keyData), error)
+    const at = db.clock()
+    if (canRetry(at)) return
+    ensure(db.run('DELETE FROM invites WHERE digest=?', digest).changes, error)
+    // Keep only a coarse deadline. A retry never extends the original window.
+    const day = 24 * hour
+    db.run('INSERT INTO issue_receipts VALUES(?,?)', receipt, (Math.floor(at / day) + 2) * day)
+  })
   return Buffer.from(sig).toString('base64')
 }
-export const creditSchema = z.strictObject({ message: z.base64().max(120), proof: z.base64().length(344) })
 export function spend(db: Store, credit: Credit) {
   const message = Buffer.from(credit.message, 'base64')
   const key = JSON.parse(db.get('issuer') ?? 'null') as JsonWebKey | null

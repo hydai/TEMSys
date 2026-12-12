@@ -2046,7 +2046,7 @@ test('upgrading a v2 database preserves staff roles and initializes the account 
   const db = new Store(dir)
   try {
     assert.deepEqual(db.staff(), [{ name: 'retired', role: 'editor', active: false, accountVersion: 1 }])
-    assert.equal(db.one<{ user_version: number }>('PRAGMA user_version')?.user_version, 3)
+    assert.equal(db.one<{ user_version: number }>('PRAGMA user_version')?.user_version, 4)
   } finally {
     db.close()
   }
