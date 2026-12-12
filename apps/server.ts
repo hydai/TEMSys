@@ -7,9 +7,9 @@ import { readerFiles } from './static.ts'
 import { setTimeout as wait } from 'node:timers/promises'
 import { z } from 'zod'
 import { staffPassword } from '../packages/shared.ts'
-import { Store, Problem, ensure } from '../packages/store.ts'
-import { writerAction, staffAction, overview } from '../packages/editorial.ts'
-import { publicIssuer, issue } from '../packages/issuer.ts'
+import { Store, ensure } from '../packages/store.ts'
+import { staffAction, overview } from '../packages/editorial.ts'
+import { authorApi, apiError } from './author-api.ts'
 import { passkey } from '../packages/passkey.ts'
 import { sha } from '../packages/proofs.ts'
 import { work, buildSite } from '../packages/publisher.ts'
@@ -91,32 +91,9 @@ if (process.env.TEM_JOB_MODE === 'worker') {
       await next()
     })
     app.use('/api/*', bodyLimit({ maxSize: 20_000_000 }))
-    app.onError((e, c) => {
-      if (e instanceof Problem) return c.json({ error: e.message }, e.status as 403)
-      if (e instanceof z.ZodError || e instanceof SyntaxError)
-        return c.json({ error: '請檢查必填資料、附件及可能暴露身分的資訊' }, 422)
-      if (process.env.NODE_ENV === 'test') console.error(e.name)
-      return c.json({ error: '操作未完成，請核對狀態再試' }, 500)
-    })
+    app.onError(apiError)
     app.get('/health', (c) => c.json({ ready: true, scope: 'local', mode }))
-    if (mode === 'author') {
-      app.get('/api/issuer', (c) => c.json(publicIssuer(db)))
-      app.post('/api/issue', async (c) => {
-        db.limit('issue', 60, 60)
-        return c.json({ signature: await issue(db, await c.req.json()) })
-      })
-      app.post('/api/challenge', (c) => {
-        db.limit('author', 180, 60)
-        return c.json(db.challenge('author'))
-      })
-      app.post('/api/message', async (c) => {
-        // Only the signed application envelope reaches the editorial service.
-        const envelope = await c.req.json<{ request: { action: string } }>()
-        const result = writerAction(db, envelope)
-        return c.json(result, envelope.request.action === 'submit' ? 201 : 200)
-      })
-      app.get('/api/glossary', (c) => c.json(db.terms()))
-    }
+    if (mode === 'author') app.route('/', authorApi(db, 'both'))
     if (mode === 'staff') {
       app.post('/api/login', async (c) => {
         const { name, password } = z

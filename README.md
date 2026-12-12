@@ -59,6 +59,12 @@ python3 docs/examples/privacy_check.py
 
 檢查使用虛構的識別碼與地址，沒有網路、郵件或錢包操作。它能找出特定資料欄位造成的身分關聯。即使檢查通過，仍須驗證實際客戶端、網路、日誌、備份及鏈上操作的隱私。
 
+## 本機轉送實驗
+
+在安裝相依套件、OpenSSL 和測試瀏覽器後執行 `npm run lab:relay`。實驗會另建暫存資料庫，讓兩個瀏覽器環境透過本機轉送程序送出三篇合成稿，並驗證重送、修訂、簽署、出刊及復原。日常的 `npm run demo` 仍使用原本的三個入口。
+
+**簽發與投稿的順序仍可能暴露關聯。** 同時看得到兩端順序時，逐篇領取額度後立即投稿的三筆配對都猜中。詳見[實驗方法及判讀限制](docs/privacy.md#隔離轉送實驗)與[重跑方式](docs/local.md#重跑轉送實驗)。真人投稿及正式領款仍暫緩。
+
 ## 現行流程的依據
 
 [專欄首頁](https://medium.com/taipei-ethereum-meetup/)與 [2026 徵稿規則](https://medium.com/taipei-ethereum-meetup/tem-medium-2026-call-for-articles-f41e7221ded7)記錄了原有 Medium 草稿、Email 聯絡、AI 揭露、審稿與獎勵規則。現有[稿費網站](https://ethertw.github.io/RoyaltyAutoClaim/)及其[原始碼快照](https://github.com/EtherTW/RoyaltyAutoClaim/tree/f43e779917b5d71f3245433487edd4a06759bf5d)是相容性分析的依據。資料最小化與逐稿聯絡方式是本案對現行流程的調整。

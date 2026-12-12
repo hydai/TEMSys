@@ -85,8 +85,7 @@ for (const mode of ['author', 'staff', 'reader']) {
     '</title><link rel="stylesheet" href="katex.min.css"><link rel="stylesheet" href="style.css"></head><body><div id="root"></div><script type="module" src="app.js"></script></body></html>'
   writeFileSync(folder + '/index.html', html)
   const files = list(folder).filter((file) => file !== 'checksums.txt')
-  writeFileSync(
-    folder + '/checksums.txt',
-    files.map((file) => sha(readFileSync(join(folder, file))) + '  ' + file).join('\n') + '\n',
-  )
+  const sums = files.map((file) => sha(readFileSync(join(folder, file))) + '  ' + file).join('\n') + '\n'
+  writeFileSync(folder + '/checksums.txt', sums)
+  if (mode === 'author') writeFileSync('dist/author.sha256', sha(sums))
 }

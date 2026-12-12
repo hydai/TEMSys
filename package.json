@@ -15,11 +15,13 @@
     "demo": "npm run build && node tools/manage.ts demo && npm start",
     "manage": "node tools/manage.ts",
     "e2e": "node tests/browser.ts",
+    "prelab:relay": "npm run build",
+    "lab:relay": "node --test tests/relay/*.test.ts",
     "pretest": "npm run build",
     "pree2e": "npm run build",
     "membership": "node tools/membership.ts",
     "lint:article": "node tools/lint.ts",
-    "ci": "npm run check && npm test && python3 docs/examples/privacy_check.py && npm run e2e"
+    "ci": "npm run check && npm test && python3 docs/examples/privacy_check.py && npm run e2e && npm run lab:relay"
   },
   "dependencies": {
     "@cloudflare/blindrsa-ts": "0.4.6",
