@@ -100,6 +100,17 @@ async function newPage(n: number, width = 1360) {
     if (req.url().endsWith('/api/message')) {
       const message = req.postDataJSON()
       const action = (message.request ?? message).action
+      if (action === 'consent') {
+        for (const control of [
+          page.getByLabel('同意本版授權'),
+          page.getByLabel('動畫', { exact: true }),
+          page.getByLabel(/使用獨立發表金鑰/),
+          page.getByLabel('發表金鑰備份密碼'),
+          button(page, '確認定稿與授權'),
+        ]) {
+          if (!(await control.isDisabled())) errors.push('Editable consent during signing')
+        }
+      }
       if (action === 'comment') {
         if (
           !(await page.getByLabel('審稿意見').isDisabled()) ||
@@ -124,7 +135,8 @@ async function newPage(n: number, width = 1360) {
       if (cmd.action === retry.action) {
         retry.commands.push(cmd)
         retry.nonces.push(envelope.nonce)
-        if (retry.commands.length === 1) {
+        const attempt = retry.commands.length
+        if (attempt === 1 || (cmd.action === 'submit' && attempt <= 4)) {
           const result = await route.fetch()
           if (!result.ok()) errors.push('Ambiguous write failed before response')
           if (cmd.action === 'submit') {
@@ -134,6 +146,17 @@ async function newPage(n: number, width = 1360) {
               (await page.locator('.cm-content').isEditable())
             )
               errors.push('Draft editable during submission')
+          }
+          if (cmd.action === 'revise') {
+            return route.fulfill({ status: 200, json: { ok: true, id: cmd.id, version: cmd.version + 1 } })
+          }
+          if (cmd.action === 'submit' && attempt <= 3) {
+            const wrong = [
+              {},
+              { ok: true, id: cmd.id, seq: 1 },
+              { ok: true, duplicate: true, id: '0'.repeat(32) },
+            ]
+            return route.fulfill({ status: 200, json: wrong[attempt - 1] })
           }
           return route.fulfill({ status: 200, contentType: 'application/json', body: '{' })
         }
@@ -184,6 +207,9 @@ try {
   await visible(author, '投稿設定')
   await author.screenshot({ path: screens + '/author.png', fullPage: true })
   await click(author, '載入範例')
+  await author.getByLabel('AI 使用說明').fill('hidden@example.org')
+  await author.getByLabel('AI 使用揭露').selectOption('未使用')
+  assert.equal(await author.getByLabel('AI 使用說明').count(), 0)
   await click(author, '預覽')
   await author.locator('.katex').first().waitFor()
   await author.getByLabel('本機加密密碼').fill(password)
@@ -197,15 +223,23 @@ try {
   await author.getByLabel(/已檢查內文/).check()
   await click(author, '撰寫')
   const submitRetry = loseReply(author, 'submit')
-  await click(author, '送出投稿')
-  await visible(author, retryText)
-  assert.deepEqual([...errors], [])
-  assert.ok(await author.getByLabel('文章標題').isEnabled())
+  for (let i = 0; i < 4; i++) {
+    await click(author, '送出投稿')
+    await visible(author, retryText)
+    assert.deepEqual([...errors], [])
+    assert.equal(await author.getByLabel('文章標題').inputValue(), '用一棵樹驗證整份名單')
+    assert.equal(await author.getByLabel('一次性投稿額度').inputValue(), invite)
+    await author.getByLabel('關閉').click()
+  }
   await click(author, '送出投稿')
   await visible(author, '待分派')
-  assert.equal(submitRetry.commands.length, 2)
-  assert.deepEqual(submitRetry.commands[0], submitRetry.commands[1])
-  assert.notEqual(submitRetry.nonces[0], submitRetry.nonces[1])
+  const sent = (submitRetry.commands[0] as { data: { draft: { ai: string; explanation: string } } }).data
+    .draft
+  assert.equal(sent.ai, '未使用')
+  assert.equal(sent.explanation, '')
+  assert.equal(submitRetry.commands.length, 5)
+  for (const cmd of submitRetry.commands) assert.deepEqual(cmd, submitRetry.commands[0])
+  assert.equal(new Set(submitRetry.nonces).size, 5)
   const editor = await newPage(1)
   await signIn(editor, 'editor')
   const cdp = await editor.context().newCDPSession(editor)
@@ -269,7 +303,12 @@ try {
   }
   await recover(author)
   const second = await newPage(0)
+  await second.getByLabel('曾在其他地方發表').check()
+  await second.getByLabel('非識別性說明').fill('本機既刊來源')
   await click(second, '載入範例')
+  assert.ok(await second.getByLabel('曾在其他地方發表').isChecked())
+  assert.equal(await second.getByLabel('非識別性說明').inputValue(), '本機既刊來源')
+  await second.getByLabel('曾在其他地方發表').uncheck()
   await second.getByLabel('文章標題').fill('待續新稿')
   await second.getByLabel('本機加密密碼').fill(password)
   const more = second.waitForEvent('download')
@@ -425,7 +464,11 @@ try {
   assert.notEqual(consentRetry.nonces[0], consentRetry.nonces[1])
   await click(editor, '更新')
   await click(editor, '立即出刊')
-  await visible(editor, '待出刊')
+  // An immediate release may advance before the desk's status read returns.
+  await editor
+    .locator('.heading .pill')
+    .filter({ hasText: /^(待出刊|出刊中|已出刊)$/ })
+    .waitFor()
   for (let attempt = 0; attempt < 80; attempt++) {
     if (
       await fetch(root(2) + '/search.json')
@@ -619,8 +662,44 @@ try {
   await click(second, '送回修訂')
   await visible(second, '既刊稿請補上非識別性說明')
   await source.fill('已重新核對合成來源')
+  const revised = loseReply(second, 'revise')
+  await click(second, '送回修訂')
+  await visible(second, retryText)
+  assert.equal(await source.inputValue(), '已重新核對合成來源')
   await click(second, '送回修訂')
   await visible(second, '已修訂')
+  assert.deepEqual(revised.commands[0], revised.commands[1])
+  for (const ambiguous of [false, true]) {
+    const keys: string[] = []
+    const actions: string[] = []
+    const intercept = async (route: import('playwright').Route) => {
+      const envelope = route.request().postDataJSON()
+      const action = envelope.request.action
+      actions.push(action)
+      keys.push(envelope.key)
+      if (action === 'rotate' || keys.length === 2) {
+        const response = await route.fetch()
+        if (!response.ok()) errors.push('Rotation or status read failed unexpectedly')
+        if (action === 'rotate' && !ambiguous) return route.fulfill({ response })
+        return route.fulfill({ status: 200, contentType: 'application/json', body: '{' })
+      }
+      return route.fallback()
+    }
+    await second.route('**/api/message', intercept)
+    await second.getByText('金鑰與撤回', { exact: true }).click()
+    await second.getByLabel('新復原密碼').fill(password)
+    const replacement = second.waitForEvent('download')
+    await click(second, '輪替逐稿金鑰')
+    assert.match((await replacement).suggestedFilename(), /^tem-next-/)
+    await visible(second, ambiguous ? '金鑰輪替結果待確認' : '逐稿金鑰已輪替')
+    await visible(second, '暫時無法讀取進度，請稍後重試。')
+    await click(second, '重新讀取進度')
+    await visible(second, '已修訂')
+    assert.deepEqual(actions, ['rotate', 'read', 'read'])
+    assert.notEqual(keys[0], keys[1])
+    assert.equal(keys[1], keys[2])
+    await second.unroute('**/api/message', intercept)
+  }
   const mobile = await newPage(0, 390)
   await visible(mobile, '投稿設定')
   await mobile.screenshot({ path: screens + '/mobile.png', fullPage: true })

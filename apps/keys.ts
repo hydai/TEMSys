@@ -1,5 +1,6 @@
-import { encode, randomID, authorization, type Action, keySchema, id } from '../packages/shared.ts'
-import { post } from './ui.tsx'
+import { encode, randomID, authorization, type Action, keySchema, id, statuses } from '../packages/shared.ts'
+import { z } from 'zod'
+import { post, UnconfirmedWrite } from './ui.tsx'
 export type Kit = { id: string; secret: string; key: string }
 const pack = (bytes: ArrayBuffer) =>
   btoa(String.fromCharCode(...new Uint8Array(bytes)))
@@ -74,10 +75,31 @@ export async function decrypt(file: string, password: string) {
     throw Error('無法解開復原檔，請確認檔案與密碼')
   }
 }
+const accepted = z.strictObject({ ok: z.literal(true), id })
+const acknowledgement = z.union([
+  accepted.extend({ duplicate: z.literal(true) }),
+  accepted.extend({ seq: z.literal(1), at: z.int().positive() }),
+  accepted.extend({ version: z.int().positive(), status: z.enum(Object.values(statuses)) }),
+])
 export async function send<T>(kit: Kit, request: Action) {
   const { nonce, expires } = await post<{ nonce: string; expires: number }>('challenge')
   const proof = await signature(kit, authorization(kit.key, nonce, expires, request))
-  return post<T>('message', { request, nonce, ...proof })
+  const result = await post<T>('message', { request, nonce, ...proof })
+  if (request.action === 'read') return result
+  // Validate inside useWrites' delivery callback, before it forgets the
+  // operation ID or the author discards any part of a local draft.
+  const ack = acknowledgement.safeParse(result)
+  if (!ack.success || ack.data.id !== request.id) throw new UnconfirmedWrite()
+  if ('duplicate' in ack.data) return result
+  if (request.action === 'submit') {
+    if (!('seq' in ack.data)) throw new UnconfirmedWrite()
+  } else if (
+    !('version' in ack.data) ||
+    ack.data.version !== request.version + 1 ||
+    (request.action === 'revise' && ack.data.status !== statuses.Revised)
+  )
+    throw new UnconfirmedWrite()
+  return result
 }
 export function download(name: string, s: string) {
   const a = document.createElement('a')

@@ -97,10 +97,11 @@ async function imageAsset(file: File, index: number) {
   if (data.length > 2800000) throw Error('轉檔後圖片超過 2 MB')
   return { name: 'image-' + index + '.png', data, credit: '', rights: '自製 CC BY-SA 4.0' as const }
 }
-function keepPrior(draft: Draft, base?: Draft): Draft {
+function editableDraft(draft: Draft, base?: Draft): Draft {
+  if (draft.ai === '未使用' && draft.explanation) draft = { ...draft, explanation: '' }
   return base?.prior && !draft.prior ? { ...draft, prior: true, source: base.source } : draft
 }
-type Receipt = { kit: Kit; message: string }
+type Receipt = { kit: Kit; message: string; rotation?: 'confirmed' | 'pending' }
 function Author() {
   const [terms, setTerms] = useState<Term[]>([])
   const [drafts, saveDrafts] = useState<Record<string, Draft>>({}),
@@ -131,7 +132,7 @@ function Author() {
   // Keep drafts in this tab only. Reading or replying can advance row.version
   // without changing the manuscript revision the local edits were based on.
   const draftKey = row ? row.id + '/' + (edit ?? row.revision.seq) : 'new'
-  const draft = keepPrior(drafts[draftKey] ?? blank(), row?.revision)
+  const draft = editableDraft(drafts[draftKey] ?? blank(), row?.revision)
   const stale = !!row && (edit !== row.revision.seq || row.status !== 'ChangesRequested')
   const otherBases = row
     ? Object.keys(drafts).filter(
@@ -156,8 +157,8 @@ function Author() {
   const editor = useRef<import('@uiw/react-codemirror').ReactCodeMirrorRef>(null)
   const update = (value: Partial<Draft>) =>
     saveDrafts((current) => {
-      const existing = keepPrior(current[draftKey] ?? blank(), row?.revision)
-      return { ...current, [draftKey]: keepPrior({ ...existing, ...value }, row?.revision) }
+      const existing = editableDraft(current[draftKey] ?? blank(), row?.revision)
+      return { ...current, [draftKey]: editableDraft({ ...existing, ...value }, row?.revision) }
     })
   function discard() {
     saveDrafts((current) => {
@@ -232,6 +233,7 @@ function Author() {
     } catch {
       throw Error('暫時無法讀取進度，請稍後重試。')
     }
+    if (accepted.rotation) rotation.current = null
     setNotice(accepted.message)
   }
   const submit = () =>
@@ -332,11 +334,20 @@ function Author() {
         {alert}
         {restorePanel}
         <section className="card">
-          <h2>{receipt.message}</h2>
-          <p>稿件已送達，無須再次送出。可在本頁重讀進度，或稍後用復原包取回稿件。</p>
+          <h2>{receipt.rotation === 'pending' ? '金鑰輪替結果待確認' : receipt.message}</h2>
+          {receipt.rotation ? (
+            <p>重新讀取會使用新金鑰。請保留新復原包與密碼，核對成功前請勿再次輪替。</p>
+          ) : (
+            <p>稿件已送達，無須再次送出。可在本頁重讀進度，或稍後用復原包取回稿件。</p>
+          )}
           <button className="primary" disabled={busy} onClick={() => task(() => readReceipt(receipt))}>
             <RefreshCw /> 重新讀取進度
           </button>
+          {receipt.rotation === 'pending' && kit && (
+            <button disabled={busy} onClick={() => task(() => refresh(kit))}>
+              用原金鑰核對進度
+            </button>
+          )}
         </section>
       </Shell>
     )
@@ -397,7 +408,7 @@ function Author() {
                 )
               })}
               {row.status === 'Accepted' && !row.consent && (
-                <>
+                <fieldset className="draft-fields" disabled={busy}>
                   <p>
                     請核對左側定稿、署名與素材。出刊後將依{' '}
                     <a href={licenseURL} target="_blank" rel="noreferrer">
@@ -473,7 +484,7 @@ function Author() {
                   >
                     確認定稿與授權
                   </button>
-                </>
+                </fieldset>
               )}
               {row.consent && <p>已確認第 {row.revision.seq} 版 · CC BY-SA 4.0</p>}
               {row.status === 'Published' &&
@@ -503,7 +514,12 @@ function Author() {
               <details>
                 <summary>金鑰與撤回</summary>
                 <Field label="新復原密碼">
-                  <input type="password" value={pass} onChange={(e) => secret(e.target.value)} />
+                  <input
+                    disabled={busy}
+                    type="password"
+                    value={pass}
+                    onChange={(e) => secret(e.target.value)}
+                  />
                 </Field>
                 <button
                   onClick={() =>
@@ -518,22 +534,19 @@ function Author() {
                         k,
                         'tem-rotate-v1/' + row.id + '/' + row.version + '/' + kit.key,
                       )
+                      const accepted: Receipt = { kit: k, message: '逐稿金鑰已輪替', rotation: 'confirmed' }
                       try {
                         await write(kit.key, 'rotate', row, proof, (request) => send(kit, request))
+                        // Acknowledgement invalidates the previous kit immediately.
+                        store(k)
                       } catch (e) {
-                        // A successful rotation immediately revokes the previous
-                        // key. Check the new key before asking for another attempt.
                         if (!(e instanceof UnconfirmedWrite)) throw e
-                        try {
-                          await refresh(k)
-                        } catch {
-                          throw e
-                        }
-                        rotation.current = null
-                        return
+                        // Keep both kits until a signed read establishes which one is active.
+                        accepted.rotation = 'pending'
                       }
-                      await refresh(k)
-                      rotation.current = null
+                      secret('')
+                      acknowledge(accepted)
+                      await readReceipt(accepted)
                     })
                   }
                 >
@@ -574,7 +587,8 @@ function Author() {
           <button
             disabled={busy}
             onClick={() => {
-              if (!draft.markdown || window.confirm('以範例替換本機草稿？')) update(sample)
+              if (!draft.markdown || window.confirm('以範例替換本機草稿？'))
+                update({ ...sample, prior: draft.prior, source: draft.source })
             }}
           >
             <BookOpen /> 載入範例
@@ -877,7 +891,7 @@ function Author() {
                       if (!window.confirm('已核對新版？這會以目前草稿取代該版在本頁的草稿，不會自動送出。'))
                         return
                       saveDrafts((current) => {
-                        const next = { ...current, [key]: keepPrior(draft, row.revision) }
+                        const next = { ...current, [key]: editableDraft(draft, row.revision) }
                         delete next[draftKey]
                         return next
                       })
