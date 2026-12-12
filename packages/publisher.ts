@@ -362,10 +362,12 @@ function publishLocked(db: Store, r: Row) {
   ensure(!item.removed)
   const entry = item.entries.find((e) => e.number === rev.number)
   if (entry) {
-    ensure(entry.root === root, '公開版本衝突', 409)
-    const path = 'articles/' + r.article + '/v' + rev.number + '/manifest.json'
+    const { tip } = base
+    ensure(tip && entry.root === root, '公開版本衝突', 409)
+    const edition = 'articles/' + r.article + '/v' + rev.number
+    const path = edition + '/manifest.json'
     ensure(git(dir, 'rev-parse', '--is-shallow-repository') === 'false', '請復原完整發行歷史')
-    const hash = git(dir, 'log', '--first-parent', '--diff-filter=A', '--format=%H', '--', path)
+    const hash = git(dir, 'log', '--first-parent', '--diff-filter=A', '--format=%H', tip, '--', path)
       .split('\n')
       .at(-1)
     ensure(hash && sha(git(dir, 'show', hash + ':' + path)) === root, '原始出刊提交不符')
@@ -380,6 +382,21 @@ function publishLocked(db: Store, r: Row) {
         (first.authorHash === undefined || first.authorHash === entry.authorHash),
       '原始出刊目錄不符',
     )
+    // A signed catalog alone does not prove the committed files are intact.
+    // Verify the exact tip and bind the original release to the same file tree.
+    const stage = mkdtempSync(join(db.dir, 'publication-'))
+    try {
+      checkout(db, stage, tip)
+      const verified = inspect(stage, new Set([db.get('public')!]))
+      ensure(canonical(verified.catalog) === canonical(catalog), '重試出刊目錄不符')
+      ensure(
+        git(stage, 'rev-parse', hash + ':' + edition) === git(stage, 'rev-parse', tip + ':' + edition),
+        '原始出刊檔案不符',
+      )
+      ensure(mainTip(db) === tip, '核對期間出版庫已更新')
+    } finally {
+      rmSync(stage, { recursive: true, force: true })
+    }
     return { hash, at: entry.at }
   }
   ensure((item.entries.at(-1)?.root ?? null) === rev.previous, '前一版不符', 409)

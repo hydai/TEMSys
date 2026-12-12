@@ -354,6 +354,46 @@ function checkOfflineArchive(out: string) {
   }
 }
 
+test('publication retries verify the pinned edition even when the working copy masks damage', async (t) => {
+  const { db, tmp, row, draft, submit, assign, approve, consent, schedule, tick } = await fixture(t)
+  const data = PNG.sync.write(new PNG({ width: 1, height: 1 })).toString('base64')
+  const image = { data, name: 'image-1.png', rights: 'CC0' as const, credit: '作者' }
+  submit({ ...draft, markdown: '![圖](assets/image-1.png)', assets: [image] })
+  assign()
+  approve()
+  consent()
+  schedule()
+  due(db)
+  const first = publish(db, row())
+  const library = here(db)
+  const clean = join(tmp, 'verified')
+  git(tmp, 'clone', '--quiet', library, clean)
+  const edition = join(library, 'articles', row().article, 'v1')
+  for (const file of ['article.md', 'assets/image-1.png', 'signatures.json']) {
+    if (file === 'assets/image-1.png') rmSync(join(edition, file))
+    else writeFileSync(join(edition, file), 'damaged')
+    git(library, 'add', '--all', '--', 'articles')
+    commitTestCatalog(db)
+    git(library, 'restore', '--source', first.hash, '--', 'articles')
+    assert.equal(inspect(library, new Set([db.get('public')!])).editions.length, 1)
+    assert.throws(() => publish(db, row()))
+  }
+  work(db)
+  assert.equal(row().status, 'Publishing')
+  assert.deepEqual(row().releases, [])
+  assert.equal(db.all("SELECT * FROM outbox WHERE dest IN ('system/royalty','site','mirror')").length, 0)
+  renameSync(library, join(tmp, 'damaged'))
+  renameSync(clean, library)
+  tick(1100)
+  work(db)
+  assert.equal(row().status, 'Published')
+  assert.deepEqual(
+    row().releases.map((r) => r.commit),
+    [first.hash],
+  )
+  assert.ok(row().royaltyTitle)
+})
+
 test('authorized release recovers Git write, independent build, consent, correction, retraction and old jobs', async (t) => {
   const { db, dir, tmp, row, run, author, draft, submit, assign, approve, schedule, consent, tick } =
     await fixture(t)
