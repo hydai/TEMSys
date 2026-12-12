@@ -749,7 +749,7 @@ function execute(db: Store, a: Actor, b: Action): object {
     case 'recipient': {
       ensure(author(a) && eligibility(r.revision) === '可模擬評級')
       state('Published')
-      ensure(r.royaltyTitle, '稿費標題待核對', 409)
+      ensure(r.royaltyTitle && !db.royaltyTitleTaken(r.id, r.royaltyTitle), '稿費標題待核對', 409)
       const { address, previous } = z
         .strictObject({ address: z.string().regex(/^wallet:[a-f0-9]{32}$/), previous: z.string().nullable() })
         .parse(data)
@@ -776,6 +776,7 @@ function execute(db: Store, a: Actor, b: Action): object {
       ensure(editor)
       state('Published')
       ensure(eligibility(r.revision) === '可模擬評級' && r.royaltyTitle, '無模擬領款資格', 409)
+      ensure(!db.royaltyTitleTaken(r.id, r.royaltyTitle), '稿費標題待核對', 409)
       const v = z
         .strictObject({
           levels: z.array(z.union([z.literal(20), z.literal(40), z.literal(60), z.literal(80)])).max(10),

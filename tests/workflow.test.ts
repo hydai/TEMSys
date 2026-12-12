@@ -1103,6 +1103,47 @@ test('queued follow-ups are cancelled on withdrawal or a new deadline', async (t
   }
 })
 
+test('cross-article normalized royalty collisions require reconciliation without blocking publication', async (t) => {
+  const { db, ready, draft, row, run, author, dir, users, action } = await fixture(t)
+  ready()
+  const second = row()
+  work(db)
+  const first = row()
+  assert.ok(first.royaltyTitle)
+  // Different article and source title, identical eight-digit suffix and v2 key.
+  second.id = randomID()
+  second.article = first.article.slice(0, 8) + randomID().slice(8)
+  second.revision = revision({ ...draft, title: '測\u200b試稿' }, 1, second.article, db.clock(), null, 1)
+  second.consent!.root = second.revision.root
+  db.run('INSERT INTO papers VALUES(?,?,?)', second.id, keypair().key, JSON.stringify(second))
+  work(db)
+  const other = db.getPaper(second.id)!.row
+  assert.equal(other.status, 'Published')
+  assert.ok(existsSync(join(dir, 'site', 'read', other.article, 'index.html')))
+  assert.equal(other.royaltyTitle, undefined)
+  assert.ok(db.one("SELECT 1 FROM audit WHERE id=? AND action='royaltyPending'", other.id))
+  assert.ok(db.one("SELECT 1 FROM outbox WHERE id=? AND dest='system/royalty' AND state='failed'", other.id))
+  assert.match(other.inbox[0].message, /待核對/)
+  const simulation = { route: 'admin', levels: [20, 40], claim: true }
+  const request = { ...action('simulation', simulation, other.version), id: other.id }
+  assert.throws(() => staffAction(db, users.editor, request), /資格|待核對/)
+  assert.equal(row().royaltyTitle, first.royaltyTitle)
+  run(author, 'recipient', { address: 'wallet:' + randomID(), previous: null })
+  assert.equal((run('editor', 'simulation', simulation) as { status: string }).status, '模擬已領')
+  // Legacy installations may already contain two active registrations.
+  db.save({ ...other, royaltyTitle: first.royaltyTitle, fixtureRecipient: 'wallet:' + randomID() })
+  assert.throws(() => run('editor', 'simulation', simulation), /待核對/)
+  assert.throws(() => staffAction(db, users.editor, request), /待核對/)
+  assert.throws(
+    () =>
+      run(author, 'recipient', {
+        previous: row().fixtureRecipient,
+        address: 'wallet:' + randomID(),
+      }),
+    /待核對/,
+  )
+})
+
 test('invalid royalty titles do not block publication or the reader', async (t) => {
   for (const reward of ['領取', '待決'] as const) {
     const { db, dir, draft, submit, assign, approve, consent, schedule, row, run, author } = await fixture(t)

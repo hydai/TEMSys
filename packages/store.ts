@@ -202,6 +202,15 @@ export class Store {
   papers() {
     return this.all<{ doc: string }>('SELECT doc FROM papers').map((o) => JSON.parse(o.doc) as Row)
   }
+  // Published papers retain their normalized first-edition key, even after
+  // correction or retraction. Compare the entire key under the writer lock.
+  royaltyTitleTaken(id: string, title: string) {
+    return !!this.one(
+      "SELECT 1 FROM papers WHERE id<>? AND json_extract(doc, '$.royaltyTitle')=? LIMIT 1",
+      id,
+      title,
+    )
+  }
   save(row: Row) {
     this.run('UPDATE papers SET doc=? WHERE id=?', JSON.stringify(row), row.id)
   }

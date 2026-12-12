@@ -662,16 +662,19 @@ function deliver(db: Store, job: Job) {
     const original = [...r.history, r.revision].find((v) => v.seq === r.releases[0]?.seq)
     ensure(original && original.root === r.releases[0].root, '首版稿件不符')
     if (eligibility(original) !== '可模擬評級') return 'cancelled'
+    let title
     try {
-      r.royaltyTitle = royaltyTitle(
-        original.title + ' by ' + original.byline + '-' + r.article.slice(0, 8),
-      ).title
+      title = royaltyTitle(original.title + ' by ' + original.byline + '-' + r.article.slice(0, 8)).title
     } catch {
+      title = null
+    }
+    if (!title || db.royaltyTitleTaken(id, title)) {
       db.record('system', id, 'royaltyPending', r.status)
       notify(db, r, '稿費標題待核對，暫停模擬領款')
       db.save(r)
       return 'failed'
     }
+    r.royaltyTitle = title
     db.save(r)
   } else if (dest === 'retract') {
     if (!r || r.status !== 'Retracted') return 'cancelled'
