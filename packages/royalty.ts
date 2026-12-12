@@ -1,5 +1,5 @@
 import { keccak_256 } from '@noble/hashes/sha3.js'
-import { encode, hex } from './shared.ts'
+import { canonical, encode, hex } from './shared.ts'
 export function royaltyTitle(value: string) {
   const title = value
     .replace(/[\u200b-\u200d\u2060\ufeff]/g, '')
@@ -30,7 +30,7 @@ export type Event = {
   | { type: 'revoke' }
 )
 type Case = { title: string; recipient: string; levels: number[]; claimed: boolean; revoked: boolean }
-export function replay(events: Event[], canonical: Map<number, string>, decimals = 6) {
+export function replay(events: Event[], canonicalBlocks: Map<number, string>, decimals = 6) {
   const seen = new Map<string, string>(),
     votes = new Set<string>(),
     cases = new Map<string, Case>()
@@ -39,15 +39,16 @@ export function replay(events: Event[], canonical: Map<number, string>, decimals
       ? (BigInt(c.levels.reduce((a, b) => a + b, 0)) * 10n ** BigInt(decimals)) / BigInt(c.levels.length)
       : 0n
   for (const e of [...events].sort((a, b) => a.block - b.block || a.order - b.order || a.index - b.index)) {
-    if (e.network !== 'local' || e.contract !== 'fixture-v2' || !canonical.has(e.block))
+    if (e.network !== 'local' || e.contract !== 'fixture-v2' || !canonicalBlocks.has(e.block))
       throw Error('事件來源或區塊缺漏，等待核對')
-    if (canonical.get(e.block) !== e.hash) continue
+    if (canonicalBlocks.get(e.block) !== e.hash) continue
     const key = [e.network, e.contract, e.tx, e.index].join('/')
+    const value = canonical(e)
     if (seen.has(key)) {
-      if (seen.get(key) !== JSON.stringify(e)) throw Error('事件衝突')
+      if (seen.get(key) !== value) throw Error('事件衝突')
       continue
     }
-    seen.set(key, JSON.stringify(e))
+    seen.set(key, value)
     const { title, id } = royaltyTitle(e.title)
     const c = cases.get(title)
     if ('recipient' in e && !/^wallet:[a-z0-9-]+$/i.test(e.recipient)) throw Error('僅接受合成地址')

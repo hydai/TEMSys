@@ -431,6 +431,9 @@ test('v2 projection normalizes title, includes two votes, truncates, handles reo
   const review: Event = { ...base, type: 'review', level: 40, index: 1, nullifier: 'foo' }
   const map = new Map([[1, 'h']])
   assert.equal(replay([register, review, review], map)[0].count, 1)
+  const reordered = Object.fromEntries(Object.entries(review).reverse()) as Event
+  assert.equal(replay([register, review, reordered], map)[0].count, 1)
+  assert.throws(() => replay([register, review, { ...review, level: 60 }], map), /衝突/)
   assert.throws(() => replay([register, review, { ...review, index: 2 }], map))
   assert.throws(() => replay([register, { ...register, index: 1 }], map))
   assert.throws(() => replay([review], map))
