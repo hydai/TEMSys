@@ -1,0 +1,732 @@
+import { z } from 'zod'
+import { PNG } from 'pngjs'
+import { Store, ensure, conflict, hidden, hour } from './store.ts'
+import { pack, valid, sha, checkRelease } from './proofs.ts'
+import { spend, creditSchema } from './issuer.ts'
+import { renderedText } from './passages.ts'
+import { adaptation, storyboard } from './media.ts'
+import { render } from './render.ts'
+import { simulate } from './royalty.ts'
+import {
+  actionSchema,
+  authorization,
+  canonical,
+  draftSchema,
+  eligibility,
+  id,
+  keySchema,
+  locate,
+  media,
+  normalize,
+  policy,
+  randomID,
+  roles,
+  signatureSchema,
+  statuses,
+  text,
+  type Action,
+  type Row,
+  type Staff,
+  type Revision,
+  type Draft,
+  type Status,
+} from './shared.ts'
+
+type Writer = { key: string }
+type Actor = Writer | Staff
+const actorName = (a: Actor) => ('key' in a ? 'author' : a.name)
+const author = (a: Actor): a is Writer => 'key' in a
+export const access = (s: Staff, r: Row) =>
+  s.active &&
+  ((s.role === 'editor' && r.editor === s.name) || (s.role === 'reviewer' && r.reviewers.includes(s.name)))
+const finished = (status: Status) => ['Rejected', 'Withdrawn', 'Retracted'].includes(status)
+const anchorSchema = z.strictObject({
+  exact: text(600),
+  prefix: z.string().max(120),
+  suffix: z.string().max(120),
+  start: z.int().nonnegative(),
+  end: z.int().positive(),
+})
+const termSchema = z.strictObject({
+  from: text(64),
+  to: text(64),
+  language: z.enum(['zh-TW', 'en', 'ja', 'other']),
+  context: text(150),
+  exceptions: z.array(text(50)).max(10),
+  aliases: z.array(text(64)).max(10),
+})
+const common = (r: Row) => ({
+  id: r.id,
+  status: r.status,
+  version: r.version,
+  locked: r.locked,
+  editor: r.editor,
+  title: r.revision.title,
+  seq: r.revision.seq,
+  updated: r.updated,
+})
+export function overview(db: Store, s: Staff) {
+  const admin = s.role === 'admin'
+  const rows = db.papers().filter((r) => admin || access(s, r))
+  return {
+    staff: s,
+    people: db.staff(),
+    terms: db.terms(s.role === 'editor'),
+    rows: rows
+      .map((r) => (admin ? { ...common(r), title: '稿件 ' + r.id.slice(0, 8) } : common(r)))
+      .sort((a, b) => b.updated - a.updated),
+    audit: admin ? db.all('SELECT * FROM audit ORDER BY seq DESC LIMIT 80') : [],
+    reports: admin ? db.all("SELECT k,state,tries FROM outbox WHERE state IN ('failed','uncertain')") : [],
+    notifications: db
+      .all<{ id: string; message: string; due: number }>(
+        "SELECT id,message,due FROM outbox WHERE dest=? AND state='done' ORDER BY due DESC LIMIT 80",
+        s.name,
+      )
+      .filter((n) => rows.some((r) => r.id === n.id)),
+  }
+}
+function view(r: Row, a: Actor) {
+  if (!author(a)) return r
+  return {
+    ...r,
+    editor: '',
+    reviewers: [],
+    votes: [],
+    threads: r.threads
+      .filter((t) => !t.internal)
+      .map((t) => ({
+        ...t,
+        messages: t.messages.map((m) => ({ ...m, who: m.who === 'author' ? 'author' : 'review' })),
+      })),
+    adaptations: [],
+  }
+}
+function validatePNG(data: string) {
+  const raw = Buffer.from(data, 'base64')
+  ensure(
+    data === raw.toString('base64') && raw.length > 32 && raw.readUInt32BE(16) * raw.readUInt32BE(20) <= 8e6,
+    '圖片尺寸或格式無效',
+    422,
+  )
+  let pos = 8
+  while (pos + 12 <= raw.length) {
+    const type = raw.toString('ascii', pos + 4, pos + 8)
+    ensure(
+      ['IHDR', 'IDAT', 'IEND', 'sRGB', 'gAMA', 'pHYs', 'cHRM', 'PLTE', 'tRNS'].includes(type),
+      '請先清除圖檔中繼資料',
+      422,
+    )
+    pos += raw.readUInt32BE(pos) + 12
+    if (type === 'IEND') break
+  }
+  ensure(pos === raw.length, '無效的 PNG', 422)
+  try {
+    PNG.sync.read(raw, { checkCRC: true })
+  } catch {
+    ensure(false, '無效的 PNG', 422)
+  }
+}
+export function revision(
+  d: Draft,
+  seq: number,
+  article: string,
+  now: number,
+  previous: string | null,
+  number: number,
+): Revision {
+  d.markdown = normalize(d.markdown)
+  ensure(!render(d).missing, '圖片或替代文字缺漏', 422)
+  for (const asset of d.assets) {
+    ensure(d.markdown.includes('assets/' + asset.name), '請移除未引用的附件', 422)
+    validatePNG(asset.data)
+  }
+  return { ...d, seq, number, previous, root: pack(article, d, number, previous).root, created: now }
+}
+function cancelCorrection(r: Row) {
+  const release = r.releases.at(-1)!
+  const all = [...r.history, r.revision]
+  const index = all.findIndex((x) => x.seq === release.seq)
+  ensure(index >= 0, conflict, 409)
+  r.history = all.slice(0, index)
+  r.revision = all[index]
+  r.discarded = [...(r.discarded ?? []), ...all.slice(index + 1)]
+  for (const t of r.threads) if (t.seq >= release.seq) t.state = 'resolved'
+  r.correction = release.summary
+  r.consent = structuredClone(release.consent)
+  r.scheduled = 0
+  r.votes = []
+  r.status = 'Published'
+}
+function create(db: Store, a: Writer, b: Action) {
+  const { invite, draft } = z.strictObject({ invite: creditSchema, draft: draftSchema }).parse(b.data)
+  const editor = db.staff().find((s) => s.active && s.role === 'editor')
+  ensure(editor, '尚無值班編輯', 409)
+  ensure(
+    b.version === 0 &&
+      !db.get('publication-key/' + sha(a.key)) &&
+      !db.one('SELECT 1 FROM papers WHERE author_key=?', a.key) &&
+      !db.one('SELECT 1 FROM old_keys WHERE digest=?', sha(a.key)),
+    '請建立新的逐稿金鑰',
+    409,
+  )
+  spend(db, invite)
+  const article = randomID(),
+    now = db.clock()
+  const r: Row = {
+    id: b.id,
+    article,
+    status: 'Submitted',
+    version: 1,
+    editor: editor.name,
+    reviewers: [],
+    created: now,
+    updated: now,
+    responded: false,
+    followUp: now + 72 * hour,
+    locked: false,
+    revision: revision(draft, 1, article, now, null, 1),
+    history: [],
+    threads: [],
+    votes: [],
+    inbox: [],
+    scheduled: 0,
+    releases: [],
+    reason: '',
+    correction: '',
+    adaptations: [],
+  }
+  db.run('INSERT INTO papers VALUES(?,?,?)', r.id, a.key, JSON.stringify(r))
+  return r
+}
+
+export function notify(db: Store, r: Row, msg: string, internal = false) {
+  const now = db.clock()
+  if (!internal) r.inbox.unshift({ at: now, message: msg })
+  for (const dest of [r.editor, ...r.reviewers]) {
+    db.enqueue([r.id, r.version, dest, sha(msg)].join('/'), r.id, dest, msg)
+  }
+}
+
+const envelope = z.strictObject({
+  key: keySchema,
+  nonce: id,
+  signature: signatureSchema.shape.signature,
+  request: actionSchema,
+})
+export function writerAction(db: Store, input: unknown) {
+  const { request, key, signature, nonce } = envelope.parse(input)
+  const expires = db.consume(nonce, 'author')
+  ensure(valid(key, authorization(key, nonce, expires, request), signature), '逐稿證明無效', 401)
+  return db.tx(() => execute(db, { key }, request))
+}
+export function staffAction(db: Store, token: string, input: unknown) {
+  return db.tx(() => execute(db, db.session(token), actionSchema.parse(input)))
+}
+function execute(db: Store, a: Actor, b: Action): unknown {
+  const { action, data } = b
+  const found = db.getPaper(b.id)
+  const scope = (author(a) ? 'writer/' + a.key : 'staff/' + a.name) + '/' + b.id
+  const digest = sha(canonical(b))
+  const staff = !author(a) ? a : undefined
+  const admin = staff?.role === 'admin'
+  const global = ['staff', 'retry', 'termApproval', 'termRevert', 'invite'].includes(action)
+  if (global) ensure(staff)
+  else if (found) {
+    ensure(
+      author(a)
+        ? found.key === a.key && !found.row.locked
+        : access(a, found.row) || (admin && ['lock', 'transfer'].includes(action)),
+      hidden,
+      404,
+    )
+  } else ensure(author(a) && action === 'submit', hidden, 404)
+  if (action === 'read') return view(found!.row, a)
+  const previous = db.one<{ digest: string }>(
+    'SELECT digest FROM operations WHERE scope=? AND op=?',
+    scope,
+    b.op,
+  )
+  if (previous) {
+    ensure(previous.digest === digest, '重複操作的內容已變更', 409)
+    return { ok: true, duplicate: true, id: b.id }
+  }
+  db.run('INSERT INTO operations VALUES (?,?,?)', scope, b.op, digest)
+  if (global) {
+    if (action === 'termApproval' || action === 'termRevert') {
+      ensure(staff?.role === 'editor')
+      const version = z.int().positive().parse(data.version)
+      const t = db.one<{ value: string; approved: number }>('SELECT * FROM terms WHERE version=?', version)
+      ensure(t, '詞條不存在', 404)
+      if (action === 'termApproval') {
+        ensure(!t.approved, '詞條已處理', 409)
+        db.run('UPDATE terms SET approved=1 WHERE version=?', version)
+      } else {
+        ensure(t.approved)
+        const v = termSchema.parse(JSON.parse(t.value))
+        const old = db.terms().find((o) => o.from === v.from && o.language === v.language)
+        ensure(old?.version === version, conflict, 409)
+        const prior = db.one<{ value: string }>(
+          `SELECT value FROM terms WHERE approved AND version<? AND json_extract(value,'$.from')=? AND json_extract(value,'$.language')=? ORDER BY version DESC LIMIT 1`,
+          version,
+          v.from,
+          v.language,
+        )
+        db.run(
+          'INSERT INTO terms(value,approved) VALUES(?,1)',
+          prior?.value ?? JSON.stringify({ ...v, deleted: true }),
+        )
+      }
+      db.enqueue('dictionary/' + b.op, '', 'site', '更新詞典')
+    } else {
+      ensure(admin)
+      if (action === 'staff') {
+        const { name, role, active, password } = z
+          .strictObject({
+            name: text(32),
+            role: z.enum(roles),
+            active: z.boolean(),
+            password: z.string().min(12).max(128).optional(),
+          })
+          .parse(data)
+        ensure(name !== staff!.name && name !== 'author' && name !== 'system')
+        const existing = db.staff().find((user) => user.name === name)
+        if (!active || role !== 'editor')
+          ensure(!db.papers().some((r) => r.editor === name && !finished(r.status)), '請先移交責任稿件', 409)
+        ensure(
+          !db.papers().some((r) => r.status === 'Publishing' && r.reviewers.includes(name)),
+          '請等該稿完成出版',
+          409,
+        )
+        if (password) db.manage(name, role, password, active)
+        else {
+          ensure(existing, '新增帳號需要密碼', 422)
+          db.run('UPDATE staff SET active=?,role=? WHERE name=?', +active, role, name)
+          db.run('DELETE FROM sessions WHERE name=?', name)
+        }
+        if (!active || role !== 'reviewer')
+          for (const r of db.papers().filter((r) => r.reviewers.includes(name))) {
+            r.reviewers = r.reviewers.filter((n) => n !== name)
+            r.votes = r.votes.filter((n) => n !== name)
+            if (['Scheduled', 'Accepted'].includes(r.status)) {
+              r.status = 'InReview'
+              delete r.consent
+              r.scheduled = 0
+            }
+            r.version++
+            db.save(r)
+          }
+        db.record(staff!.name, name, 'account', active ? role : 'disabled')
+      }
+      if (action === 'invite') {
+        db.record(staff!.name, '', 'invite')
+        return { invite: db.invite() }
+      }
+      if (action === 'retry') {
+        ensure(
+          db.run(
+            "UPDATE outbox SET state='pending',tries=0,due=? WHERE k=? AND state='failed'",
+            db.clock(),
+            text(250).parse(data.job),
+          ).changes,
+        )
+      }
+    }
+    db.record(actorName(a), '', action)
+    return { ok: true }
+  }
+  if (action === 'submit') {
+    ensure(author(a) && !found, '稿件已存在', 409)
+    const row = create(db, a, b)
+    notify(db, row, '投稿已收件')
+    db.save(row)
+    db.record('author', row.id, 'submit', row.status)
+    return { ok: true, id: row.id, seq: 1, at: row.created }
+  }
+  const r = found!.row,
+    now = db.clock()
+  ensure(r.version === b.version, conflict, 409)
+  const editor = staff?.role === 'editor'
+  const reviewer = staff?.role === 'reviewer'
+  const state = (...allowed: Status[]) => ensure(allowed.includes(r.status), conflict, 409)
+  let msg = '',
+    internal = false
+  ensure(r.status !== 'Publishing', '出版作業進行中', 409)
+  switch (action) {
+    case 'lock':
+      ensure(admin && typeof data.locked === 'boolean')
+      r.locked = data.locked
+      if (r.locked && r.status === 'Scheduled') {
+        r.scheduled = 0
+        r.status = 'Accepted'
+      }
+      msg = r.locked ? '暫停稿件權限' : '恢復稿件權限'
+      break
+    case 'transfer':
+      ensure(admin)
+      ensure(typeof data.to === 'string' && db.user(data.to)?.role === 'editor')
+      r.editor = data.to
+      msg = '已更換責任編輯'
+      break
+    case 'rotate': {
+      ensure(author(a))
+      const { key, signature } = signatureSchema.parse(data)
+      ensure(key !== a.key && valid(key, 'tem-rotate-v1/' + r.id + '/' + r.version + '/' + a.key, signature))
+      ensure(
+        !db.get('publication-key/' + sha(key)) &&
+          !db.one('SELECT 1 FROM papers WHERE author_key=?', key) &&
+          !db.one('SELECT 1 FROM old_keys WHERE digest=?', sha(key)),
+        '不可重用金鑰',
+        409,
+      )
+      db.run('INSERT INTO old_keys VALUES(?)', sha(a.key))
+      db.run('UPDATE papers SET author_key=? WHERE id=?', key, r.id)
+      msg = '已輪替稿件金鑰'
+      break
+    }
+    case 'assign': {
+      ensure(editor)
+      state('Submitted', 'InReview', 'Revised', 'Delayed', 'ChangesRequested')
+      const list = z.array(text(32)).min(1).max(10).parse(data.reviewers)
+      ensure(
+        list.every((n) => n !== r.editor && db.user(n)?.role === 'reviewer'),
+        '請選擇有效的獨立審稿人',
+        422,
+      )
+      r.reviewers = [...new Set(list)]
+      r.votes = r.votes.filter((n) => list.includes(n))
+      if (r.status !== 'ChangesRequested') r.status = 'InReview'
+      r.responded = true
+      msg = '已安排審稿'
+      break
+    }
+    case 'delay':
+      ensure(editor)
+      state('Submitted', 'InReview')
+      r.reason = text(300).parse(data.reason)
+      r.status = 'Delayed'
+      r.responded = true
+      r.followUp = z.int().gt(now).parse(data.followUp)
+      msg = '延遲審查 · ' + r.reason
+      break
+    case 'comment': {
+      ensure(reviewer || editor)
+      state('InReview', 'ChangesRequested', 'Revised')
+      const v = z
+        .strictObject({
+          anchor: anchorSchema.nullable(),
+          body: text(),
+          required: z.boolean(),
+          internal: z.boolean(),
+        })
+        .parse(data)
+      ensure(!v.required || !v.internal, '內部意見不能要求作者回覆', 422)
+      if (v.anchor) {
+        const { start, end, exact, prefix, suffix } = v.anchor
+        const body = Array.from(renderedText(render(r.revision).html))
+        ensure(
+          end <= body.length &&
+            start < end &&
+            body.slice(start, end).join('') === exact &&
+            body.slice(0, start).join('').endsWith(prefix) &&
+            body.slice(end).join('').startsWith(suffix),
+          '選文已變更',
+          409,
+        )
+      }
+      r.threads.push({
+        id: randomID(),
+        seq: r.revision.seq,
+        anchor: v.anchor,
+        required: v.required,
+        internal: v.internal,
+        state: 'open',
+        needsAnchor: false,
+        messages: [{ who: staff!.name, body: v.body, at: now }],
+      })
+      internal = v.internal
+      msg = internal ? '有新的內部意見' : '有新的審稿意見'
+      if (v.required) r.votes = []
+      break
+    }
+    case 'reply':
+    case 'resolve':
+    case 'reopen': {
+      state('InReview', 'ChangesRequested', 'Revised')
+      const t = r.threads.find((t) => t.id === data.thread)
+      ensure(t && (!t.internal || !author(a)), hidden, 404)
+      internal = t.internal
+      if (action === 'reply') {
+        ensure(t.state !== 'resolved', '討論已結束', 409)
+        const body = text().parse(data.body)
+        t.messages.push({ who: actorName(a), body, at: now })
+        t.state = author(a) ? 'answered' : 'open'
+        msg = internal ? '內部回覆' : author(a) ? '作者已回覆' : '審稿人已回覆'
+      } else {
+        ensure(reviewer)
+        t.state = action === 'resolve' ? 'resolved' : 'open'
+        msg = action === 'resolve' ? '討論已結案' : '討論重新開啟'
+      }
+      if (t.required && t.state === 'open') r.votes = []
+      break
+    }
+    case 'return':
+      ensure(editor)
+      state('InReview')
+      ensure(
+        r.threads.some((t) => !t.internal && t.state !== 'resolved'),
+        '尚無待處理的意見',
+        409,
+      )
+      r.status = 'ChangesRequested'
+      msg = '請處理修訂建議'
+      break
+    case 'revise': {
+      ensure(author(a))
+      state('ChangesRequested')
+      ensure(
+        r.threads.every((t) => !t.required || t.state !== 'open'),
+        '請先逐項回覆必要意見',
+        409,
+      )
+      const { draft, seq } = z.strictObject({ draft: draftSchema, seq: z.int() }).parse(data)
+      ensure(seq === r.revision.seq && (!r.revision.prior || draft.prior), conflict, 409)
+      r.history.push(r.revision)
+      const next = Math.max(seq, ...(r.discarded ?? []).map((v) => v.seq)) + 1
+      r.revision = revision(
+        draft,
+        next,
+        r.article,
+        now,
+        r.releases.at(-1)?.root ?? null,
+        r.releases.length + 1,
+      )
+      const body = renderedText(render(r.revision).html)
+      for (const t of r.threads) if (t.anchor) t.needsAnchor = !locate(body, t.anchor)
+      r.status = 'Revised'
+      delete r.consent
+      r.votes = []
+      msg = '已送回新版'
+      break
+    }
+    case 'vote':
+      ensure(reviewer)
+      state('InReview')
+      ensure(
+        !r.votes.includes(staff!.name) && r.threads.every((t) => !t.required || t.state === 'resolved'),
+        '請先處理必要討論或確認是否已審查',
+        409,
+      )
+      r.votes.push(staff!.name)
+      msg = '已提交審查結論'
+      internal = true
+      break
+    case 'accept':
+      ensure(editor)
+      state('InReview')
+      ensure(
+        !r.locked &&
+          r.votes.some((n) => r.reviewers.includes(n) && db.user(n)?.role === 'reviewer') &&
+          r.threads.every((t) => !t.required || t.state === 'resolved'),
+        '需要獨立審查及所有必要討論結案',
+        409,
+      )
+      r.status = 'Accepted'
+      msg = '審稿通過，請確認定稿與授權'
+      break
+    case 'reject':
+      ensure(editor)
+      state('InReview')
+      r.reason = text(300).parse(data.reason)
+      if (r.releases.length) cancelCorrection(r)
+      else r.status = 'Rejected'
+      msg = '退稿 · ' + r.reason
+      break
+    case 'withdraw':
+      ensure(author(a) && !finished(r.status) && r.status !== 'Published')
+      if (r.releases.length) cancelCorrection(r)
+      else r.status = 'Withdrawn'
+      r.scheduled = 0
+      msg = '已撤回'
+      break
+    case 'consent': {
+      ensure(author(a))
+      state('Accepted')
+      const c = z
+        .strictObject({
+          policy: z.literal(policy),
+          root: z.literal(r.revision.root),
+          rights: z.enum(['本人擁有權利', '已取得所有權利人授權']),
+          permissions: z.array(z.enum(media)).max(4),
+          signature: signatureSchema.optional(),
+        })
+        .parse(data)
+      if (c.signature) {
+        const pub = c.signature.key
+        ensure(
+          pub !== db.get('public') &&
+            !db.one('SELECT 1 FROM papers WHERE author_key=?', pub) &&
+            !db.one('SELECT 1 FROM old_keys WHERE digest=?', sha(pub)) &&
+            checkRelease(r.article, r.revision, c.signature, 'author', new Set([pub])),
+          '發表簽章無效',
+          422,
+        )
+        const purpose = 'publication-key/' + sha(pub)
+        ensure(!db.get(purpose) || db.get(purpose) === r.article, '請使用獨立的發表金鑰', 422)
+        db.set(purpose, r.article)
+      }
+      r.consent = { ...c, at: now }
+      msg = '定稿及授權已確認'
+      break
+    }
+    case 'schedule':
+      ensure(editor)
+      state('Accepted')
+      ensure(r.consent?.root === r.revision.root && !r.locked, '尚未同意定稿或稿件已停用', 409)
+      r.scheduled = z.int().nonnegative().parse(data.when) || now
+      r.status = 'Scheduled'
+      msg = '已排入出版'
+      break
+    case 'cancel':
+      ensure(editor)
+      state('Accepted', 'Scheduled')
+      r.status = 'InReview'
+      r.scheduled = 0
+      delete r.consent
+      r.votes = []
+      msg = '已取消核准'
+      break
+    case 'correct':
+      ensure(editor)
+      state('Published')
+      r.adaptations.forEach((job) => (job.state = 'cancelled'))
+      r.correction = text(300).parse(data.summary)
+      r.threads.push({
+        id: randomID(),
+        seq: r.revision.seq,
+        anchor: null,
+        internal: false,
+        required: true,
+        state: 'open',
+        needsAnchor: false,
+        messages: [{ who: r.editor, body: r.correction, at: now }],
+      })
+      r.status = 'ChangesRequested'
+      delete r.consent
+      r.votes = []
+      msg = '請提供更正版本'
+      break
+    case 'retract':
+      ensure(editor && r.releases.length && r.status !== 'Retracted')
+      r.reason = text(300).parse(data.reason)
+      r.status = 'Retracted'
+      r.scheduled = 0
+      r.adaptations.forEach((t) => (t.state = 'cancelled'))
+      db.set('pending-retraction/' + r.id, 'hold')
+      db.enqueue('remove/' + r.article, r.id, 'retract', r.reason)
+      msg = '已撤稿 · ' + r.reason
+      break
+    case 'term':
+      ensure(!finished(r.status))
+      db.run('INSERT INTO terms(value) VALUES(?)', JSON.stringify(termSchema.parse(data)))
+      msg = '已提議詞條'
+      internal = !!staff
+      break
+    case 'recipient': {
+      ensure(author(a) && eligibility(r.revision) === '可模擬評級')
+      state('Published')
+      const { address, previous } = z
+        .strictObject({ address: z.string().regex(/^wallet:[a-f0-9]{32}$/), previous: z.string().nullable() })
+        .parse(data)
+      ensure(
+        (r.fixtureRecipient ?? null) === previous &&
+          !db.papers().some((row) => row.fixtureRecipient === address),
+        conflict,
+        409,
+      )
+      r.fixtureRecipient = address
+      msg = '合成地址已確認，未送出交易'
+      break
+    }
+    case 'simulation': {
+      ensure(editor)
+      state('Published')
+      ensure(eligibility(r.revision) === '可模擬評級' && r.royaltyTitle, '無模擬領款資格', 409)
+      const v = z
+        .strictObject({
+          levels: z.array(z.union([z.literal(20), z.literal(40), z.literal(60), z.literal(80)])).max(10),
+          route: z.enum(['mail', 'admin']),
+          claim: z.boolean(),
+        })
+        .parse(data)
+      ensure(!v.claim || v.levels.length >= 2, '評級不足', 422)
+      ensure(r.fixtureRecipient, '作者尚未確認本篇合成地址', 409)
+      const result = simulate(r.royaltyTitle, v.route, v.levels, v.claim, r.fixtureRecipient)
+      db.record('editor', r.id, 'simulate', result.status)
+      return result
+    }
+    case 'revokeMedia': {
+      ensure(author(a))
+      state('Published')
+      const medium = z.enum(media).parse(data.kind)
+      ensure(r.consent)
+      r.consent.permissions = r.consent.permissions.filter((x) => x !== medium)
+      r.releases.at(-1)!.consent = structuredClone(r.consent)
+      r.adaptations.filter((x) => x.kind === medium).forEach((x) => (x.state = 'cancelled'))
+      msg = '已停止官方改作'
+      break
+    }
+    case 'adapt':
+    case 'approveMedia':
+    case 'selectMedia':
+    case 'exportMedia': {
+      ensure(editor)
+      state('Published')
+      const kind = z.enum(media).parse(data.kind)
+      ensure(
+        r.consent?.root === r.revision.root && r.consent.permissions.includes(kind),
+        '本版未獲此項同意',
+        403,
+      )
+      if (action === 'adapt')
+        r.adaptations.push({
+          id: randomID(),
+          kind,
+          root: r.revision.root,
+          state: 'pending',
+          content: storyboard(r.revision, kind),
+        })
+      else {
+        const t = r.adaptations.find(
+          (t) => t.kind === kind && t.id === data.job && t.root === r.revision.root,
+        )
+        if (action === 'exportMedia') {
+          ensure(t?.state === 'approved' && data.rights === true && !r.locked)
+          db.record(actorName(a), r.id, 'exportMedia', kind)
+          return adaptation(r.revision, r.article, kind, t.content)
+        }
+        ensure(t?.state === 'pending')
+        if (action === 'selectMedia') {
+          const [title, ...lines] = t.content.split('\n')
+          const indices = z.array(z.int().nonnegative().lt(lines.length)).min(1).max(3).parse(data.indices)
+          t.content = [title, ...new Set(indices.map((i) => lines[i]))].join('\n')
+        } else {
+          ensure(data.rights === true)
+          t.state = 'approved'
+        }
+      }
+      internal = true
+      msg = '官方素材工作已更新'
+      break
+    }
+    default:
+      ensure(false, '未知操作', 422)
+  }
+  if (!internal) {
+    r.updated = now
+    r.version++
+  }
+  db.record(actorName(a), r.id, action, r.status)
+  notify(db, r, msg, internal)
+  db.save(r)
+  return { ok: true, id: r.id, version: r.version, status: statuses[r.status] }
+}

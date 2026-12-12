@@ -1,0 +1,214 @@
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
+import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { sha } from './proofs.ts'
+import { randomID, type Row, type Role, type Staff, type Term } from './shared.ts'
+export class Problem extends Error {
+  status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+export function ensure(value: unknown, msg = '不允許這項操作', status = 403): asserts value {
+  if (!value) throw new Problem(status, msg)
+}
+export const hidden = '找不到稿件'
+export const conflict = '稿件已更新，請重新整理並比較版本'
+export const secret = () => randomBytes(32).toString('base64url')
+export const hour = 3600000
+export type User = Staff & { digest: string; salt: string; passkey: string | null }
+export class Store {
+  db: DatabaseSync
+  dir: string
+  clock: () => number
+  constructor(dir: string, clock = Date.now) {
+    this.dir = dir
+    this.clock = clock
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    this.db = new DatabaseSync(join(dir, 'journal.db'))
+    this.db.exec(
+      `PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;`,
+    )
+    if (this.one<{ user_version: number }>('PRAGMA user_version')!.user_version > 1)
+      throw Error('資料庫版本過新')
+    this.db.exec(`BEGIN IMMEDIATE;
+ CREATE TABLE IF NOT EXISTS staff(name TEXT PRIMARY KEY,role TEXT NOT NULL,active INTEGER NOT NULL,digest TEXT,salt TEXT,passkey TEXT);
+ CREATE TABLE IF NOT EXISTS sessions(digest TEXT PRIMARY KEY,name TEXT REFERENCES staff,expires INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS challenges(nonce TEXT PRIMARY KEY,purpose TEXT NOT NULL,expires INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS invites(digest TEXT PRIMARY KEY);
+ CREATE TABLE IF NOT EXISTS spent(digest TEXT PRIMARY KEY);
+ CREATE TABLE IF NOT EXISTS papers(id TEXT PRIMARY KEY,author_key TEXT NOT NULL UNIQUE,doc TEXT NOT NULL CHECK(json_valid(doc)));
+ CREATE TABLE IF NOT EXISTS old_keys(digest TEXT PRIMARY KEY);
+ CREATE TABLE IF NOT EXISTS operations(scope TEXT,op TEXT,digest TEXT,PRIMARY KEY(scope,op));
+ CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY,at INTEGER,actor TEXT,id TEXT,action TEXT,state TEXT);
+ CREATE TABLE IF NOT EXISTS outbox(k TEXT PRIMARY KEY,id TEXT,dest TEXT,message TEXT,due INTEGER,
+  tries INTEGER DEFAULT 0,state TEXT DEFAULT 'pending',until_at INTEGER DEFAULT 0);
+ CREATE INDEX IF NOT EXISTS ready ON outbox(state,due);
+ CREATE TABLE IF NOT EXISTS terms(version INTEGER PRIMARY KEY AUTOINCREMENT,value TEXT,approved INTEGER DEFAULT 0);
+ CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT);
+ CREATE TABLE IF NOT EXISTS quotas(bucket TEXT PRIMARY KEY,n INTEGER,expires INTEGER);
+ PRAGMA user_version=1;
+ COMMIT;`)
+  }
+  all<T>(sql: string, ...args: SQLInputValue[]) {
+    return this.db.prepare(sql).all(...args) as T[]
+  }
+  one<T>(sql: string, ...args: SQLInputValue[]) {
+    return this.db.prepare(sql).get(...args) as T | undefined
+  }
+  run(sql: string, ...args: SQLInputValue[]) {
+    return this.db.prepare(sql).run(...args)
+  }
+  tx<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const v = fn()
+      this.db.exec('COMMIT')
+      return v
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
+  }
+  get(k: string) {
+    return this.one<{ v: string }>('SELECT v FROM settings WHERE k=?', k)?.v
+  }
+  set(k: string, v: string) {
+    this.run('INSERT OR REPLACE INTO settings VALUES (?,?)', k, v)
+  }
+  manage(name: string, role: Role, password: string, active = true) {
+    ensure(
+      /^[a-z][a-z0-9_-]{2,31}$/.test(name) &&
+        !['author', 'system', 'publish', 'site', 'mirror', 'retract'].includes(name) &&
+        password.length >= 12,
+      '帳號或密碼格式不符',
+      422,
+    )
+    const salt = secret()
+    const digest = scryptSync(password, salt, 32).toString('hex')
+    this.run(
+      `INSERT INTO staff VALUES(?,?,?,?,?,NULL) ON CONFLICT(name) DO UPDATE SET
+ role=excluded.role,active=excluded.active,salt=excluded.salt,digest=excluded.digest,passkey=NULL`,
+      name,
+      role,
+      +active,
+      digest,
+      salt,
+    )
+    this.run('DELETE FROM sessions WHERE name=?', name)
+  }
+  staff() {
+    return this.all<Staff>('SELECT name,role,active FROM staff ORDER BY name').map((s) => ({
+      ...s,
+      active: !!s.active,
+    }))
+  }
+  user(name: string) {
+    return this.one<User>('SELECT * FROM staff WHERE name=? AND active=1', name)
+  }
+  token(name: string) {
+    ensure(this.user(name))
+    const value = secret()
+    this.run('INSERT INTO sessions VALUES (?,?,?)', sha(value), name, this.clock() + 8 * hour)
+    return value
+  }
+  limit(bucket: string, max: number, seconds: number) {
+    this.run('DELETE FROM quotas WHERE expires<=?', this.clock())
+    const row = this.one<{ n: number }>(
+      'INSERT INTO quotas VALUES(?,1,?) ON CONFLICT(bucket) DO UPDATE SET n=n+1 RETURNING n',
+      bucket,
+      this.clock() + seconds * 1000,
+    )!
+    ensure(row.n <= max, '請稍後再試', 429)
+  }
+  login(name: string, password: string) {
+    this.limit('staff:' + sha(name), 10, 60)
+    const user = this.user(name)
+    const pass = scryptSync(password, user?.salt ?? 'missing', 32)
+    ensure(user && timingSafeEqual(pass, Buffer.from(user.digest, 'hex')), '無效的工作人員憑證', 401)
+    return this.token(name)
+  }
+  session(token: string): Staff {
+    const s = this.one<Staff>(
+      'SELECT s.name,s.role,s.active FROM staff s JOIN sessions t ON s.name=t.name WHERE s.active=1 AND t.digest=? AND t.expires>?',
+      sha(token),
+      this.clock(),
+    )
+    ensure(s, '請重新登入', 401)
+    return { ...s, active: true }
+  }
+  invite() {
+    const v = secret()
+    this.run('INSERT INTO invites VALUES (?)', sha(v))
+    return v
+  }
+  challenge(purpose: string, nonce: string = randomID()) {
+    const expires = this.clock() + 90000
+    this.run('DELETE FROM challenges WHERE expires<=?', this.clock())
+    this.run('INSERT INTO challenges VALUES(?,?,?)', nonce, purpose, expires)
+    return { expires, nonce }
+  }
+  consume(nonce: string, purpose: string) {
+    const c = this.one<{ expires: number }>(
+      'DELETE FROM challenges WHERE nonce=? AND purpose=? RETURNING expires',
+      nonce,
+      purpose,
+    )
+    ensure(c && c.expires > this.clock(), '挑戰碼已失效', 401)
+    return c.expires
+  }
+  getPaper(id: string) {
+    const r = this.one<{ author_key: string; doc: string }>(
+      'SELECT author_key,doc FROM papers WHERE id=?',
+      id,
+    )
+    return r ? { key: r.author_key, row: JSON.parse(r.doc) as Row } : undefined
+  }
+  papers() {
+    return this.all<{ doc: string }>('SELECT doc FROM papers').map((o) => JSON.parse(o.doc) as Row)
+  }
+  save(row: Row) {
+    this.run('UPDATE papers SET doc=? WHERE id=?', JSON.stringify(row), row.id)
+  }
+  record(actor: string, id: string, action: string, state = '') {
+    this.run(
+      'INSERT INTO audit(at,actor,id,action,state) VALUES(?,?,?,?,?)',
+      this.clock(),
+      actor,
+      id,
+      action,
+      state,
+    )
+  }
+  enqueue(k: string, id: string, dest: string, message: string, due = this.clock()) {
+    this.run(
+      'INSERT OR IGNORE INTO outbox(k,id,dest,message,due) VALUES(?,?,?,?,?)',
+      k,
+      id,
+      dest,
+      message,
+      due,
+    )
+  }
+  terms(pending = false) {
+    const items = this.all<{ value: string; version: number; approved: number }>(
+      'SELECT * FROM terms ORDER BY version DESC',
+    )
+    const seen = new Set<string>(),
+      result: Term[] = []
+    for (const item of items) {
+      const t = JSON.parse(item.value) as Term
+      const k = t.language + ':' + t.from
+      if (item.approved ? seen.has(k) : !pending) continue
+      if (item.approved) seen.add(k)
+      if ((t as Term & { deleted?: boolean }).deleted) continue
+      result.push({ ...t, version: item.version, approved: !!item.approved })
+    }
+    return result
+  }
+  close() {
+    this.db.close()
+  }
+}

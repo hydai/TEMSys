@@ -10,15 +10,15 @@
 | [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/deed.zh-hant) | 可依條款保存、散布與商用 | 公開改作須採相同或相容條件 |
 | [CC BY-ND 4.0](https://creativecommons.org/licenses/by-nd/4.0/deed.zh-hant) | 可依條款散布未改作的內容 | 限制散布改作，公開翻譯及改編動畫可能須另取許可 |
 
-以上是 D08 的候選方案。平台程式碼、文章與附帶範例可分別採不同授權。第三方素材逐件列出來源、權利依據與適用條件。若不能合法附在離線備份內，先取得許可、替換素材或退回修訂。
+依 D08，平台原始碼採 Apache-2.0，新稿正文採 CC BY-SA 4.0。表中其餘選項保留選型紀錄。第三方素材逐件列出來源、權利依據與適用條件。若不能合法附在離線備份內，先取得許可、替換素材或退回修訂。
 
 - 私有同意紀錄包含定稿摘要、條款版本、素材清單摘要、核准的署名、同意動作及時間。另存官方改作的媒體種類、用途、範圍和有效狀態。任何影響定稿的改動須重新確認。
-- 已合法取得的 CC 授權在遵守條款時具有不可撤回性，官方下架不保證鏡像消失。仍須處理合理可行的署名移除要求、隱私及其他權利。參考 [CC BY 法律條款第 2、3 條](https://creativecommons.org/licenses/by/4.0/legalcode.zh-hant)。
+- 已合法取得的 CC 授權在遵守條款時具有不可撤回性，官方下架不保證鏡像消失。仍須處理合理可行的署名移除要求、隱私及其他權利。參考 [CC BY-SA 法律條款第 2、3 條](https://creativecommons.org/licenses/by-sa/4.0/legalcode.zh-hant)。
 - TEM 可承諾未經當次同意不製作動畫。若文章採 BY 或 BY-SA，此內部政策無法追加對第三人的全面改作禁令。肖像、聲音與第三方素材另外確認。詳見 [S17](extensions.md#s17-搜尋與衍生內容)。
 
 ## S10 出版封裝
 
-將私有工作區和公開內容庫完全分離。以下為建議輸出，私有歷史不得作為公開 Git 的父歷史。以 `article_id` 為穩定網址依據，標題或 slug 變更保留舊網址導向。
+將私有工作區和公開內容庫完全分離。以下為本機輸出，私有歷史不得作為公開 Git 的父歷史。以 `article_id` 為穩定網址依據，標題或 slug 變更保留舊網址導向。
 
 ```text
 articles/<article_id>/v1/
@@ -26,10 +26,13 @@ articles/<article_id>/v1/
   metadata.json
   assets/
   manifest.json
-  signatures.json       (可選)
-catalog.json             (最新版本、狀態、日期、舊網址)
-glossary/                 (核准的公開詞條)
-licenses/                 (授權文字、例外與表彰資訊)
+  signatures.json       (發行者必簽，作者可選簽)
+catalog.json             (文章、版本、狀態、日期、更正與撤稿)
+glossary.json            (核准的公開詞條)
+catalog.sig              (目錄與詞典簽章)
+publisher.pub            (公開驗證金鑰)
+reader/                  (建置器、樣式、字型、LICENSE 與 NOTICE.txt)
+README.md
 ```
 
 ### 建議格式 tem-release-v1
@@ -42,21 +45,21 @@ licenses/                 (授權文字、例外與表彰資訊)
 
 ### 可重算的最小例子
 
-下例為合成樣稿，授權值只示範格式。`article.md` 的六個位元組是 `23 20 54 45 4d 0a`。以下兩段各取單行內容，排除 Markdown 程式碼區塊的結尾換行。
+下例為合成樣稿，已依 D08 將初版文件的 CC BY 測試向量更新為 CC BY-SA，故 metadata 與 root 一併改變。`article.md` 的六個位元組是 `23 20 54 45 4d 0a`。以下兩段各取單行內容，排除 Markdown 程式碼區塊的結尾換行。
 
 `metadata.json`
 
 ```json
-{"article_id":"sample-01","byline":"匿名","language":"zh-TW","license":"CC-BY-4.0","revision":1,"title":"TEM"}
+{"article_id":"sample-01","byline":"匿名","language":"zh-TW","license":"CC-BY-SA-4.0","revision":1,"title":"TEM"}
 ```
 
 `manifest.json`
 
 ```json
-{"files":[{"path":"article.md","sha256":"5ee1fb32c6c9ef7f51f101000077ae57bc78b10c43c540c3f689ae519fe0f005"},{"path":"metadata.json","sha256":"d83a30381d8b223d7ee5616ba9e61e5f189f94c6e2e9731dca69c06026ec0a0c"}],"previous_root":null,"schema":"tem-release-v1"}
+{"files":[{"path":"article.md","sha256":"5ee1fb32c6c9ef7f51f101000077ae57bc78b10c43c540c3f689ae519fe0f005"},{"path":"metadata.json","sha256":"6eaf4e4e12a3f47b1be459914cb757e1447510e127c7e5edd153524d50a85d11"}],"previous_root":null,"schema":"tem-release-v1"}
 ```
 
-預期 `release_root` 為 `91e84b194c5e94c6065680e0f75e326ded0b196f47df8ef0f381e07995f18364`。
+預期 `release_root` 為 `32afa09acae7fe61b1f4eb8908204f3446e3391f0797c487deb3ba076be7a721`。
 
 ### 發布與失敗處理
 
@@ -67,9 +70,9 @@ licenses/                 (授權文字、例外與表彰資訊)
 
 ## S11 閱讀與備份
 
-以 [Astro 靜態產生](https://docs.astro.build/en/guides/on-demand-rendering/) 輸出文章、目錄、主題、逐稿署名、穩定網址、RSS、網站地圖及原文下載。禁止依私人身分自動合併匿名作者頁。字型、排版、圖片與必要指令碼一併打包，讀者不依賴編輯 API。
+以打包好的 `reader/rebuild.mjs` 輸出文章、目錄、主題、逐稿署名、穩定網址、RSS、網站地圖及原文下載。禁止依私人身分自動合併匿名作者頁。字型、排版、圖片與必要指令碼一併打包，讀者不依賴編輯 API。
 
-每次出刊同步到另一管理域的唯讀鏡像。定期提供完整原始檔、校驗清單、預建 HTML 與 [Git Bundle](https://git-scm.com/docs/git-bundle)。若圖片存放於物件儲存，離線包仍須包含實體圖片。備份附建置工具、版本、鎖定檔和授權說明，並提供離線閱讀包。
+每次出刊同步到另一管理域的唯讀鏡像。定期提供完整原始檔、校驗清單、預建 HTML 與 [Git Bundle](https://git-scm.com/docs/git-bundle)。若圖片存放於物件儲存，離線包仍須包含實體圖片。備份附打包建置工具、第三方套件版本和授權說明，重編工具可從平台原始碼與鎖定檔開始，並提供離線閱讀包。
 
 驗收分兩次。先在沒有 TEM 帳號、API 金鑰及原站存取權的環境，以固定依賴重建作品。再斷網，以本機靜態伺服器開啟預建包，抽查公式、圖片、程式碼、下載及站內連結。
 

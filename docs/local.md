@@ -1,0 +1,127 @@
+# 本機試跑、驗證與交接
+
+本手冊適用 2026-12-13 的合成環境。讀者可從 [README](../README.md) 進入，開發者請對照[實作檔案與介面](implementation.md)。[決策 D05](decisions.md) 保留匿名信任模型的決定，暫停真人試辦。整套流程不需要 Medium、外部帳號、RPC、錢包或寄信服務。
+
+## 啟動方式
+
+### 本機 Node.js
+
+使用有 Git 的 macOS 或 Linux、Node.js 24.13 以上與 npm。在專案根目錄執行。下載依賴需連網，安裝後的合成工作流程可在離線環境執行。
+
+```sh
+npm ci
+npm run demo
+```
+
+首次建立 `editor`、`reviewer` 和兩位管理員 `keeper`、`steward`。密碼只在初次建立時印出，另發一張可兌換一次的測試額度。重啟已初始化環境可用 `npm start`，程式變動後先 `npm run build`。按 Ctrl+C 停止單機行程。新一輪完全隔離的測試可改用未使用過的目錄。
+
+```sh
+export TEM_DATA="$PWD/.local/second-run"
+export PORT=5173
+npm run demo
+```
+
+`PORT` 為投稿入口，其後兩個埠依序是編輯室和閱讀站。下文以未設定這兩個變數的預設值示範。管理指令須沿用同一個 `TEM_DATA`。建置輸出在 `dist`。資料庫經由 [Node.js SQLite](https://nodejs.org/api/sqlite.html) 存取，Node 24 可能顯示實驗性功能警告。
+
+### Docker Compose
+
+這是另一個獨立的測試環境。請先停掉使用相同連接埠的本機服務。
+
+```sh
+docker compose up --build --wait -d
+docker compose exec web node tools/manage.ts demo
+docker compose ps
+docker compose exec web node tools/manage.ts verify
+```
+
+`web` 和 `jobs` 分開執行，掛載同一個私有卷至 `/data`。網頁只在主機回環介面映射 4173 至 4175。工作行程使用內部網路。Web 容器另有連接埠映射用的橋接網路，這份設定沒有阻斷主機或瀏覽器所有對外連線。需要封閉網路時應預先備好映像並在隔離主機測試。可用 `docker compose down` 停止，保留測試卷。切勿把私有卷作為靜態網站目錄。
+
+## 從第一篇稿件到出刊
+
+1. 開啟[作者端](http://127.0.0.1:4173/)，按「載入範例」。可插入程式碼、公式與圖片。作者端提供純 Markdown 匯出。草稿只保留在分頁中，原文檔不包含圖片及表單。圖片經本機重編碼為 PNG，必須提供來源和替代文字。送出前檢查署名與內容，不可填真人識別資料。
+2. 以至少十二個字元的本機密碼建立加密復原包。檔案和密碼分開保管。確認存妥，填一次性額度，勾選資料檢查並投稿。再取一張額度可執行 `npm run manage -- invite`。額度在盲簽時消耗，兌換後的憑證留在當頁記憶體。若簽發回應遺失或換頁前未完成投稿，先用復原包查核是否已收件，再視需要產生新測試額度。
+3. 以兩個分開的瀏覽器工作階段開啟[編輯室](http://localhost:4174/)。`editor` 指派 `reviewer`。審稿人圈選文字或留下全文建議，標記必要或建議。內部意見對作者隱藏。編輯更新後要求修訂。使用通行密鑰時，先用密碼登入，按右上帳號註冊，之後沿用相同主機名稱登入。
+4. 作者按「更新進度」或用「取回稿件」在本機解密。逐項回覆必要建議，撰寫新版再送回。編輯按「交回重審」。審稿人檢查差異並結案，所有必要意見都結案後同意本版出刊。編輯重新整理並核准。
+5. 作者檢閱定稿、圖檔、署名和授權依據。正文採 CC BY-SA 4.0。官方動畫、音訊、宣傳與摘要各自選擇，預設皆關閉。選用公開發表簽章時要另外保存發表金鑰。發表金鑰和投稿復原包用途不同。
+6. 編輯確認授權完成，可立即出版或指定台北時間。工作行程在單機模式每兩秒、Compose 每三秒檢查。先寫入本機公開 Git，隨後建站與鏡像。到[閱讀站](http://127.0.0.1:4175/)核對搜尋、引用、原文、RSS、公式與圖片。公開文章 ID 和逐稿工作區 ID 不同。
+7. 另以新額度與新復原包送出一篇標為既刊的合成稿。檢查舊稿不列獎勵。新稿若選「領取」，出刊後可由作者確認隨機合成地址，編輯用兩條路徑重播不同級距。所有金額均為測試值。
+8. 需要更正時由編輯開啟新一輪，作者回覆並提供新版。更正未完成前維持原文。撤稿時填寫不含個資的公開理由，等待站點、引用索引及鏡像更新。作者無法單方面刪除已發行版本。
+
+## 管理與故障處理
+
+| 情境 | 本機處理方式 |
+| --- | --- |
+| 忘記工作人員密碼 | 由另一位管理員更新密碼。重設時撤銷原本的登入及通行密鑰。責任稿件先移交才可停用編輯 |
+| 作者復原 | 密碼與復原檔需同時具備。已持有控制權的作者可輪替逐稿金鑰，舊包隨即失效。全部遺失時僅能逐稿停權 |
+| 背景工作 | 管理頁可見失敗工作。檢查 Git 狀態、磁碟與建置結果，修復後按重試。租約五分鐘，最多嘗試五次。單次執行可用 `npm run manage -- jobs` |
+| 緊急暫停 | `npm run manage -- quarantine` 停止本機閱讀與下載。完成撤稿、資料處置與鏡像核對後，用 `npm run manage -- unquarantine` 重建再開放。異地檔案和舊 Git 歷史需另行處理 |
+| 退稿與撤回 | `npm run manage -- purge 30` 只預覽已結案且從未出刊的候選數。加 `--apply` 才會刪除對應稿件與私有待辦。30 是演練範例。舊快照、金鑰摘要及已用額度紀錄仍可能存在 |
+
+## 讀者獨立保存
+
+`.local/runtime/library` 是從零開始的公開 Git 庫，`mirror/LATEST` 指向目前的 Git Bundle，`site` 是指向當前靜態輸出的相對連結。`TEM_MIRROR` 可指定另一個專用本機目錄。請勿混用公開庫與平台程式本身的 Git 紀錄。
+
+從閱讀站下載 `source.zip` 就能取得稿件、附件、簽章、目錄與打包建置器。`offline.zip` 另含預建頁、搜尋、字型與校驗清單。自行架設時先透過另一個可信管道核對出版公鑰及建置器，簽章本身不保證建置器安全。演練時可以在備份前從原環境另存公鑰。
+
+```sh
+public_key=$(cat .local/runtime/library/publisher.pub)
+head=$(cat .local/runtime/mirror/LATEST)
+git clone ".local/runtime/mirror/$head.bundle" .local/fork
+cd .local/fork
+node reader/rebuild.mjs "$public_key" ../rebuilt
+cd ../rebuilt
+shasum -a 256 -c checksums.txt
+python3 -m http.server 4180 --bind 127.0.0.1
+```
+
+在全新資料夾執行，建置器拒絕覆寫目的地。亦可解開原文庫直接執行 `node reader/rebuild.mjs`。可選的第三個參數為站點來源網址，供 RSS 及 sitemap 使用，預設 `https://example.invalid`。打包工具會重新驗證版本、檔案、授權、簽章及目前目錄，輸出 `batch.json` 供驗證收錄。完整 Git 歷史仍可能保存已撤稿內容。
+
+## 私有備份與還原
+
+以下只在本機模擬兩處儲存。正式環境的密碼、最新檢查點與備份本體須分開管理。呼叫前先用密碼管理工具提供 `TEM_BACKUP_PASSWORD`，至少十六個字元，不在命令或 Git 裡寫入密碼。請先暫停工作與寫入。備份時若檢查到出刊中、待撤稿、未提交或過程異動，先處理並重新嘗試。
+
+```sh
+npm run manage -- verify
+npm run manage -- backup .local/safe/first.tem
+npm run manage -- restore .local/safe/first.tem .local/safe/first.tem.checkpoint .local/restored
+unset TEM_BACKUP_PASSWORD
+export TEM_DATA="$PWD/.local/restored"
+npm run manage -- verify
+```
+
+備份包含線上 SQLite 快照、私有附件與公開 Git Bundle。AES-256-GCM 加密封裝，另存加密檢查點。復原必須指定最新檢查點和全新目錄，會核對檔案、資料庫、出版、公鑰及授權狀態，撤銷所有工作階段，預設保持停機。
+
+原主機保持停止。比對最新撤稿清單、帳號停權、已刪除稿件及備份後的異動。若舊快照與舊檢查點一起被替換，本機無法自行發現回滾。缺乏最新依據時不要恢復服務。演練確認一致後再執行以下指令。
+
+```sh
+npm run manage -- resume
+npm start
+```
+
+目前以手動快照及新目錄演練，備份、鏡像與正式異地排程依 [S14](deployment.md#s14-自架與復原) 另行配置。建置器以 [Node 權限設定](https://nodejs.org/api/permissions.html) 限制檔案讀寫範圍。正式服務仍須獨立系統帳號及檔案掛載邊界。
+
+## 測試與回歸
+
+```sh
+npm run check
+npm test
+python3 docs/examples/privacy_check.py
+npm run e2e
+```
+
+`npm run ci` 串接上述四項。型別檢查、Node 整合測試、Python 3.10 以上的八組關聯案例及 Playwright 瀏覽器演練都使用合成資料。瀏覽器優先採用 Playwright 已安裝的 Chromium，否則尋找 Chrome，也可用 `TEM_CHROME` 指定本機執行檔。需要安裝時先執行 `npx playwright install chromium`。頁面向外請求會讓測試失敗。截圖只放在 `.local/screens`，未納入 Git。
+
+`npm run lint:article -- sample.md` 在本機檢查純文字稿。另可依序給定 `glossary.json` 和狀態檔，例如 `{"https://example.org/removed":404}`。失效連結會令指令失敗，未核對的外部網址只標示未驗證，不會發出請求。正式 CI 請勿把匿名稿件上傳到外部工作環境。
+
+### 可選的 Semaphore 實驗
+
+安裝開發相依套件後，預先取得指定公開測試電路，這一步只下載固定檔案，亦可在另一台機器準備後離線複製。驗證時以 [membership.ts](../tools/membership.ts) 內固定的 SHA-256 核對內容。檔案不進版控或正式容器。
+
+```sh
+mkdir -p artifacts
+curl -fsS https://snark-artifacts.pse.dev/semaphore/4.13.0/semaphore-2.wasm -o artifacts/semaphore-2.wasm
+curl -fsS https://snark-artifacts.pse.dev/semaphore/4.13.0/semaphore-2.zkey -o artifacts/semaphore-2.zkey
+npm run membership
+```
+
+每次產生新的合成身分，驗證作者群組成員及兩份獨立審稿評級證明。沒有接觸實際群組、合約或收款金鑰。

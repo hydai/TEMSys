@@ -1,0 +1,38 @@
+x-app: &app
+  image: temsys-local:0.1
+  build: .
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:mode=1777"]
+  volumes:
+    - private:/data
+  networks: [isolated]
+services:
+  web:
+    <<: *app
+    networks: [isolated, local_ports]
+    environment:
+      TEM_JOB_MODE: web
+    ports:
+      - "127.0.0.1:4173:4173"
+      - "127.0.0.1:4174:4174"
+      - "127.0.0.1:4175:4175"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4174/health').then(r=>process.exit(r.ok?0:1))"]
+      interval: 5s
+      timeout: 4s
+      retries: 5
+  jobs:
+    <<: *app
+    environment:
+      TEM_JOB_MODE: worker
+    depends_on:
+      web:
+        condition: service_healthy
+volumes:
+  private:
+networks:
+  local_ports: {}
+  isolated:
+    internal: true

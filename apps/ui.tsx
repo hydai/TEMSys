@@ -1,0 +1,467 @@
+import { useState, useRef, useMemo, type ReactNode } from 'react'
+import { diffLines } from 'diff'
+import { ArrowUpRight, MessageSquare, X, Archive, GitCompareArrows } from 'lucide-react'
+import {
+  type Draft,
+  type Action,
+  type Term,
+  type Staff,
+  type Row,
+  type Anchor,
+  statuses,
+  eligibility,
+  randomID,
+  licenseURL,
+} from '../packages/shared.ts'
+import { lint, render, checkLinks } from '../packages/render.ts'
+export const date = (t: number) =>
+  new Date(t).toLocaleString('zh-TW', {
+    timeZone: 'Asia/Taipei',
+    hour12: false,
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+export type Run = (action: string, data?: Record<string, unknown>) => Promise<boolean>
+export async function post<T>(path: string, data: unknown = {}, token = ''): Promise<T> {
+  const r = await fetch('/api/' + path, {
+    method: 'POST',
+    credentials: 'omit',
+    cache: 'no-store',
+    referrerPolicy: 'no-referrer',
+    headers: { 'Content-Type': 'application/json', ...(token ? { 'X-Tem-Token': token } : {}) },
+    body: JSON.stringify(data),
+  })
+  const json = await r.json()
+  if (!r.ok) throw Error(json.error ?? '操作失敗')
+  return json as T
+}
+export function useTask() {
+  const [busy, setBusy] = useState(false),
+    [error, setError] = useState(''),
+    [notice, setNotice] = useState('')
+  const guard = useRef(false)
+  async function task(fn: () => Promise<void>) {
+    if (guard.current) return false
+    guard.current = true
+    setBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      await fn()
+      return true
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '操作失敗')
+      return false
+    } finally {
+      guard.current = false
+      setBusy(false)
+    }
+  }
+  return {
+    busy,
+    task,
+    setNotice,
+    alert:
+      error || notice || busy ? (
+        <div className={'toast ' + (error ? 'bad' : '')} role="status">
+          {busy ? '處理中…' : error || notice}
+          {!busy && (
+            <button
+              aria-label="關閉"
+              onClick={() => {
+                setNotice('')
+                setError('')
+              }}
+            >
+              <X size={16} />
+            </button>
+          )}
+        </div>
+      ) : null,
+  }
+}
+export function command(
+  action: string,
+  r?: Pick<Row, 'id' | 'version'> | null,
+  data: Record<string, unknown> = {},
+): Action {
+  return { action, id: r?.id ?? randomID(), version: r?.version ?? 0, data, op: randomID() }
+}
+export function Shell({
+  children,
+  staff,
+  tools,
+}: {
+  children: ReactNode
+  staff?: boolean
+  tools?: ReactNode
+}) {
+  const base = Number(location.port) - (staff ? 1 : 0)
+  return (
+    <>
+      <header>
+        <div className="bar">
+          <a href="/" className="brand">
+            <svg width="30" height="34" viewBox="0 0 30 34" fill="none" aria-hidden="true">
+              <path d="M15 0 1 12l14 8 14-8z" fill="currentColor" />
+              <path d="m1 16 14 8 14-8v5l-14 9-14-9z" fill="#de5d34" />
+              <path d="M15 0v20l14-8z" fill="#2b7069" />
+            </svg>
+            TEM<span>{staff ? '編輯室' : '投稿工作區'}</span>
+          </a>
+          <nav>
+            <a target="_blank" rel="noreferrer" href={'http://' + location.hostname + ':' + (base + 2) + '/'}>
+              閱讀專欄 <ArrowUpRight />
+            </a>
+            {tools}
+          </nav>
+        </div>
+      </header>
+      <main>{children}</main>
+      <footer>TAIPEI ETHEREUM MEETUP　 /　 本機試辦 · 僅使用合成資料 · 正式領款暫緩</footer>
+    </>
+  )
+}
+export function Field({ label, children, hint }: { label: string; children: ReactNode; hint?: string }) {
+  return (
+    <label className="field">
+      <span>{label}</span>
+      {children}
+      {hint && <small>{hint}</small>}
+    </label>
+  )
+}
+export function Status({ r }: { r: Row }) {
+  return (
+    <span className={'pill ' + r.status}>
+      {r.locked ? '已停用' : r.status === 'Accepted' && r.consent ? '已授權' : statuses[r.status]}
+    </span>
+  )
+}
+export function Preview({ draft, selection }: { draft: Draft; selection?: (a: Anchor | null) => void }) {
+  const out = useMemo(() => render(draft), [draft])
+  return (
+    <div
+      className="prose"
+      onMouseUp={(e) => {
+        const current = window.getSelection()
+        if (!selection || !current?.rangeCount || current.isCollapsed) return
+        const range = current.getRangeAt(0)
+        if (!e.currentTarget.contains(range.commonAncestorContainer)) return selection(null)
+        const before = document.createRange()
+        before.selectNodeContents(e.currentTarget)
+        before.setEnd(range.startContainer, range.startOffset)
+        const body = e.currentTarget.textContent ?? '',
+          value = range.toString(),
+          exact = value.trim()
+        if (!exact || exact.length > 600) return selection(null)
+        const position = before.toString().length + value.indexOf(exact)
+        const left = Array.from(body.slice(0, position))
+        selection({
+          exact,
+          start: left.length,
+          end: left.length + Array.from(exact).length,
+          prefix: left.slice(-42).join(''),
+          suffix: Array.from(body.slice(position + exact.length))
+            .slice(0, 42)
+            .join(''),
+        })
+      }}
+      dangerouslySetInnerHTML={{ __html: out.html }}
+    />
+  )
+}
+export function Checks({ draft, terms }: { draft: Draft; terms: Term[] }) {
+  const issues = useMemo(() => lint(draft, terms), [draft, terms])
+  const links = useMemo(() => checkLinks(render(draft)).filter((l) => l.state !== '有效'), [draft])
+  return (
+    <details className="checks">
+      <summary>
+        用詞檢查　{issues.length + links.length ? issues.length + links.length + ' 則建議' : '未發現問題'}
+      </summary>
+      {issues.map((t, i) => (
+        <p key={i}>
+          第 {t.line} 行 · {t.rule}　{t.detail}
+        </p>
+      ))}
+      {links.map((l) => (
+        <p key={l.index}>
+          連結 {l.index} · {l.state}
+          {l.state === '未驗證' ? '（隔離測試不連外）' : ''}
+        </p>
+      ))}
+      <small>詞典與用詞提示供參考，保留審稿裁量。</small>
+    </details>
+  )
+}
+export function Dictionary({ run }: { run: Run }) {
+  return (
+    <details className="checks">
+      <summary>提議新譯名</summary>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault()
+          const form = e.currentTarget
+          const f = new FormData(form)
+          run('term', {
+            from: f.get('from'),
+            to: f.get('to'),
+            context: f.get('context'),
+            language: 'zh-TW',
+            aliases: String(f.get('aliases')).split(',').filter(Boolean),
+            exceptions: String(f.get('exceptions')).split(',').filter(Boolean),
+          })
+        }}
+      >
+        {Object.entries({
+          from: '原詞',
+          to: '推薦譯名',
+          context: '使用情境',
+          aliases: '同義詞，以逗號分隔',
+          exceptions: '例外，以逗號分隔',
+        }).map(([n, l]) => (
+          <Field key={n} label={l}>
+            <input required={!['aliases', 'exceptions'].includes(n)} name={n} />
+          </Field>
+        ))}
+        <button>交給編輯審核</button>
+      </form>
+    </details>
+  )
+}
+export function Reading({
+  r,
+  staff,
+  run,
+  terms,
+  extra,
+}: {
+  r: Row
+  staff?: Staff
+  run: Run
+  terms: Term[]
+  extra?: ReactNode
+}) {
+  const [seq, setSeq] = useState(r.revision.seq),
+    [mode, setMode] = useState('閱讀')
+  const [anchor, setAnchor] = useState<Anchor | null>(null),
+    [body, setBody] = useState(''),
+    [internal, setInternal] = useState(false),
+    [required, setRequired] = useState(true)
+  const [filter, setFilter] = useState('全部')
+  const versions = [...r.history, r.revision]
+  const rev = versions.find((x) => x.seq === seq) ?? r.revision
+  const prior = versions[versions.indexOf(rev) - 1]
+  const reviewing = ['InReview', 'ChangesRequested', 'Revised'].includes(r.status)
+  const d = r.revision
+  const display = (v: Draft) =>
+    v.title +
+    '\n' +
+    v.byline +
+    ' · ' +
+    v.language +
+    ' · ' +
+    v.tags.join('、') +
+    '\n' +
+    v.markdown +
+    '\n' +
+    v.assets.map((a) => a.name + ' / ' + a.credit + ' / ' + a.rights).join('\n')
+  return (
+    <div className="columns">
+      <section className="paper">
+        <div className="toolbar">
+          <select
+            aria-label="稿件版本"
+            value={rev.seq}
+            onChange={(e) => {
+              setSeq(Number(e.target.value))
+              setMode('閱讀')
+              setAnchor(null)
+            }}
+          >
+            {versions.map((v) => (
+              <option key={v.seq} value={v.seq}>
+                第 {v.seq} 版 · {date(v.created)}
+              </option>
+            ))}
+          </select>
+          <div className="tabs">
+            {['閱讀', '原文', '差異'].map((m) => (
+              <button
+                key={m}
+                className={mode === m ? 'on' : ''}
+                disabled={m === '差異' && !prior}
+                onClick={() => setMode(m)}
+              >
+                {m === '差異' && <GitCompareArrows />}
+                {m}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="readbody">
+          <h1>{rev.title}</h1>
+          <p className="meta">
+            {rev.byline}　·　{rev.language}　·　{rev.tags.join(' / ')}
+          </p>
+          {mode === '閱讀' ? (
+            <Preview draft={rev} selection={staff && rev.seq === d.seq ? setAnchor : undefined} />
+          ) : mode === '差異' && prior ? (
+            <>
+              <pre className="delta">
+                {diffLines(display(prior), display(rev)).map((p, i) => (
+                  <span key={i} className={p.added ? 'add' : p.removed ? 'del' : ''}>
+                    {p.value}
+                  </span>
+                ))}
+              </pre>
+              {rev.assets
+                .filter((a) => !prior.assets.some((b) => a.data === b.data && a.name === b.name))
+                .map((a) => (
+                  <p key={a.name}>新增或更新圖片 · {a.name}</p>
+                ))}
+            </>
+          ) : (
+            <pre className="delta">{rev.markdown}</pre>
+          )}
+          <Checks draft={rev} terms={terms} />
+          <Dictionary run={run} />
+          <details className="checks">
+            <summary>揭露與權利資料</summary>
+            <p>
+              AI · {rev.ai} {rev.explanation}
+            </p>
+            <p>既刊 · {rev.prior ? '是 ' + rev.source : '否'}</p>
+            <p>獎勵 · {eligibility(rev)}</p>
+            <a href={licenseURL} target="_blank" rel="noreferrer">
+              CC BY-SA 4.0 ↗
+            </a>
+            {rev.assets.map((a) => (
+              <p key={a.name}>
+                {a.name} · {a.credit} · {a.rights}
+              </p>
+            ))}
+            <p className="digest">{rev.root}</p>
+          </details>
+        </div>
+      </section>
+      <aside className="rail">
+        {extra}
+        <section className="card">
+          <h2>
+            <MessageSquare /> 修訂討論{' '}
+            <small>{r.threads.filter((t) => t.state !== 'resolved').length} 未結案</small>
+          </h2>
+          {staff && reviewing && rev.seq === d.seq && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                run('comment', { body, internal, required: !internal && required, anchor }).then(
+                  (success) => {
+                    if (!success) return
+                    setBody('')
+                    setAnchor(null)
+                  },
+                )
+              }}
+            >
+              {anchor ? (
+                <blockquote>
+                  {anchor.exact}
+                  <button onClick={() => setAnchor(null)} type="button">
+                    清除
+                  </button>
+                </blockquote>
+              ) : (
+                <small>在最新稿選取文字，或直接留下全文意見。</small>
+              )}
+              <textarea
+                aria-label="審稿意見"
+                required
+                placeholder="留下審稿意見…"
+                value={body}
+                onChange={(e) => setBody(e.target.value)}
+              />
+              <div className="inline">
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={required && !internal}
+                    disabled={internal}
+                    onChange={(e) => setRequired(e.target.checked)}
+                  />{' '}
+                  必要
+                </label>
+                <label>
+                  <input type="checkbox" checked={internal} onChange={(e) => setInternal(e.target.checked)} />{' '}
+                  僅內部
+                </label>
+                <button>送出意見</button>
+              </div>
+            </form>
+          )}
+          <div className="tabs">
+            {['全部', '待答', '待確認', '已結案', '需定位'].map((f) => (
+              <button key={f} className={filter === f ? 'on' : ''} onClick={() => setFilter(f)}>
+                {f}
+              </button>
+            ))}
+          </div>
+          {!r.threads.length && <p className="meta">尚無討論</p>}
+          {r.threads.map((t) => {
+            const status = { open: '待答', answered: '待確認', resolved: '已結案' }[t.state]
+            if (filter === '需定位' ? !t.needsAnchor : filter !== '全部' && status !== filter) return null
+            return (
+              <div key={t.id} className="thread">
+                <small>
+                  {t.internal ? '內部' : t.required ? '必要' : '建議'} · {status} · 第 {t.seq} 版{' '}
+                  {t.needsAnchor ? '· 需重新定位' : ''}
+                </small>
+                {t.anchor && <blockquote>{t.anchor.exact}</blockquote>}
+                {t.messages.map((m, i) => (
+                  <p key={i}>
+                    <b>{m.who === 'author' ? '作者' : m.who === 'review' ? '審稿' : m.who}</b>　{m.body}
+                  </p>
+                ))}
+                {reviewing && t.state !== 'resolved' && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault()
+                      const f = e.currentTarget
+                      run('reply', { body: new FormData(f).get('body'), thread: t.id }).then((success) => {
+                        if (success) f.reset()
+                      })
+                    }}
+                  >
+                    <input name="body" required placeholder="逐項回覆…" />
+                    <button>回覆</button>
+                  </form>
+                )}
+                {reviewing && staff?.role === 'reviewer' && (
+                  <button
+                    onClick={() => run(t.state === 'resolved' ? 'reopen' : 'resolve', { thread: t.id })}
+                  >
+                    {t.state === 'resolved' ? '重新開啟' : '確認結案'}
+                  </button>
+                )}
+              </div>
+            )
+          })}
+        </section>
+        <section className="card">
+          <h2>
+            <Archive /> 稿件信箱
+          </h2>
+          {r.inbox.slice(0, 20).map((m, i) => (
+            <p className="update" key={i}>
+              <small>{date(m.at)}</small>
+              {m.message}
+            </p>
+          ))}
+        </section>
+      </aside>
+    </div>
+  )
+}

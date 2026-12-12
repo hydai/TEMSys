@@ -1,0 +1,129 @@
+import { selectSources } from '../packages/selector.ts'
+
+const input = document.querySelector('#search'),
+  answers = document.querySelector('#answers')
+const clear = document.querySelector('#clear'),
+  useAI = document.querySelector('#local-ai')
+const rows = document.querySelectorAll('[data-id]')
+const terms = new Intl.Segmenter('zh-TW', { granularity: 'word' })
+let data = window.temData,
+  prior = '',
+  generation = 0
+function reset() {
+  prior = ''
+  answers.replaceChildren()
+  clear.hidden = true
+}
+async function current() {
+  if (location.protocol === 'file:') return data
+  const res = await fetch('search.json', { cache: 'no-store' })
+  if (!res.ok) throw Error()
+  return res.json()
+}
+function same(a, b) {
+  return a.index.length === b.index.length && a.index.every((e, i) => e.root === b.index[i].root)
+}
+async function search(ask) {
+  const version = ++generation
+  const q = input.value.toLowerCase().trim()
+  if (!q) {
+    reset()
+    for (const row of rows) row.hidden = false
+    return
+  }
+  if (ask) {
+    const fresh = await current()
+    if (version !== generation) return
+    if (!same(data, fresh)) reset()
+    data = fresh
+  }
+  const { index, glossary } = data
+  const words = new Set(
+    [...terms.segment(q)]
+      .filter(
+        (x) =>
+          x.isWordLike &&
+          x.segment.length > 1 &&
+          !['什麼', '可以', '如何', '怎麼', '有沒有', '哪些', 'the', 'how', 'what', 'and'].includes(
+            x.segment,
+          ),
+      )
+      .map((x) => x.segment),
+  )
+  words.add(q)
+  for (const t of glossary) {
+    const family = [t.from, t.to, ...t.aliases].map((v) => v.toLowerCase())
+    if (family.some((x) => words.has(x) || q.includes(x))) family.forEach((x) => words.add(x))
+  }
+  const score = (v) =>
+    [...words].reduce((s, w) => s + (v.toLowerCase().includes(w) ? (w === q ? 4 : 1) : 0), 0)
+  const all = index.flatMap((e) =>
+    e.paragraphs.map(({ text, anchor }) => ({ e, text, anchor, rank: score(text) })),
+  )
+  let matches = all.filter((m) => m.rank > 0).sort((a, b) => b.rank - a.rank || a.text.length - b.text.length)
+  const found = new Set(matches.map((m) => m.e.id))
+  index.filter((e) => score(e.title + ' ' + e.tags.join(' '))).forEach((e) => found.add(e.id))
+  for (const r of rows) r.hidden = !found.has(r.dataset.id)
+  if (!ask) return
+  const question = document.createElement('h3')
+  question.textContent = input.value
+  answers.append(question)
+  clear.hidden = false
+  const note = document.createElement('small')
+  answers.append(note)
+  if (useAI.checked && all.length) {
+    note.textContent = '正在核對本機模型…'
+    const options = (matches.length ? matches : all).slice(0, 12)
+    const chosen = await selectSources(
+      prior + '\n' + q,
+      options.map((c) => c.text),
+      4,
+    ).catch(() => null)
+    if (version !== generation) return
+    if (!same(data, await current())) {
+      reset()
+      answers.textContent = '文章狀態已變更，請重新搜尋。'
+      return
+    }
+    if (version !== generation) return
+    if (chosen) {
+      matches = chosen.map((i) => options[i])
+      note.textContent = '裝置端 AI 選文 · 請核對原文'
+    } else note.textContent = '沒有可用的本機模型，以下為關鍵字比對。'
+  } else note.textContent = '依關鍵字與詞典摘錄'
+  prior = q
+  if (!matches.length) {
+    note.textContent = '公開文章沒有足夠的相關資料。'
+    return
+  }
+  for (const { e, text, anchor } of matches.slice(0, 4)) {
+    const a = document.createElement('a')
+    a.href = 'read/' + e.id + '/v' + e.number + '/index.html#' + anchor
+    a.className = 'citation'
+    a.textContent =
+      text.slice(0, 240) +
+      (text.length > 240 ? '…' : '') +
+      '　— ' +
+      e.title +
+      ' · v' +
+      e.number +
+      ' · ' +
+      anchor.replace('passage-', '段落 ')
+    answers.append(a)
+  }
+}
+function ask() {
+  search(true).catch(() => {
+    reset()
+    answers.textContent = '無法核對目前公開版本，請稍後再試。'
+  })
+}
+input.oninput = () => search(false)
+input.onkeydown = (e) => {
+  if (e.key === 'Enter' && !e.isComposing) ask()
+}
+document.querySelector('#ask').onclick = ask
+clear.onclick = () => {
+  input.value = ''
+  search(false)
+}

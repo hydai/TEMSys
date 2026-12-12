@@ -2,7 +2,7 @@
 
 [需求索引](requirements.md) · [決策與放行條件](decisions.md) · [匿名實驗](privacy.md)
 
-本文件描述接手後要做的事。除了文末列出的離線證據，目前沒有實作可供線上使用。出刊前的實驗只使用虛構內容與身分。
+本文件記錄目前的實作、驗收設計及未完成的正式環境工作。請先依[本機手冊](local.md)建立合成資料環境。I00 至 I18 分別描述對應需求及預期驗收，實測範圍依文末證據表。
 
 ## 實作順序
 
@@ -14,50 +14,50 @@
 | 3 | 維運、編輯及隱私負責人聯測 I00、I13、I14 | 完成異地復原與資料流審查，將問題帶回 D05 至 D09。正式稿費仍待 D10 |
 | 4 | 詞典、密碼學、搜尋及內容維護者分別接 I08、I15 至 I18 | 各自建立可驗證的小型實驗。歷史內容需另行開案 |
 
-## 建議模組與相依方向
+## 實作模組
 
-初期用單一應用程式與一個背景行程，以 Docker Compose 啟動。TypeScript 共用資料型別及檢查規則。選擇 [Hono](https://hono.dev/docs/) 保留 Node.js 和 Workers 的 HTTP 移植空間，儲存、排程與檔案系統仍需各自實作介面。SQLite 適合先以單機承受編輯寫入，讀者由靜態站服務。若實測寫入競爭或多機需求超出能力，再評估 PostgreSQL。
-
-| 建議目錄 | 責任與輸入輸出 |
+| 檔案 | 責任與輸入輸出 |
 | --- | --- |
-| `apps/author` | 逐稿客戶端、本機草稿、金鑰、復原包及實際送出前預覽。軟體來源依 D05，不直接共用工作人員登入頁 |
-| `apps/editorial` | React、Vite，工作清單、差異、討論、核准與權限管理 |
-| `apps/api`、`apps/jobs` | Hono 請求驗證、權限與交易。工作行程只處理已提交的事件 |
-| `packages/core`、`packages/database` | 狀態轉移、資料約束、SQLite 遷移。可評估 Drizzle，業務邏輯不依賴特定雲端 SDK |
-| `packages/markdown`、`packages/publishing` | 固定版本的解析器、公開序列化、版本摘要、產物掃描及出刊對帳 |
-| `packages/storage`、`packages/royalty` | 私有物件介面，獨立的 v2 合成事件回放器。後者沒有實際簽署及發送能力 |
-| `apps/website`、`deploy` | Astro 只讀公開封裝。另管 Compose、靜態部署、備份及還原程序 |
+| [author.tsx](../apps/author.tsx)、[keys.ts](../apps/keys.ts)、[quota.ts](../packages/quota.ts) | 逐稿編輯、獨立金鑰、復原包、額度盲化及明文檢查 |
+| [staff.tsx](../apps/staff.tsx)、[ui.tsx](../apps/ui.tsx) | 審稿清單、比較、討論、核准、權限與素材工作 |
+| [server.ts](../apps/server.ts)、[passkey.ts](../packages/passkey.ts)、[issuer.ts](../packages/issuer.ts) | Hono 三個本機來源、工作人員驗證及額度簽發。測試版共用主機 |
+| [shared.ts](../packages/shared.ts)、[editorial.ts](../packages/editorial.ts)、[store.ts](../packages/store.ts) | Zod 契約、狀態及授權檢查、SQLite WAL 交易及 outbox |
+| [render.ts](../packages/render.ts)、[passages.ts](../packages/passages.ts)、[lint.ts](../tools/lint.ts) | 預覽與出刊共用解析器、渲染文字定位、詞彙和離線連結檢查 |
+| [proofs.ts](../packages/proofs.ts)、[archive.ts](../packages/archive.ts)、[publisher.ts](../packages/publisher.ts) | 版本摘要與簽章、內容核對、Git 發行與鏡像、提醒及重試 |
+| [reader.ts](../apps/reader.ts)、[search.js](../apps/search.js)、[selector.ts](../packages/selector.ts)、[media.ts](../packages/media.ts) | 離線重建、全文與問答引用、選用本機模型及改作草案 |
+| [royalty.ts](../packages/royalty.ts)、[membership.ts](../tools/membership.ts) | 合成 v2 事件回放與隔離的 Semaphore 資格及評級實驗 |
+| [build.ts](../tools/build.ts)、[manage.ts](../tools/manage.ts)、[recovery.ts](../packages/recovery.ts) | esbuild、初始設定、CLI、備份及復原 |
 
 ## 私有資料契約
 
-所有欄位為建議的最低資訊。資料保存與刪除日期受 D06 約束。私有端與公開庫之間只輸出 S10 所列資料。
+目前以 Node.js 內建 SQLite 建立 schema v1。資料夾以環境變數 `TEM_DATA` 選擇。寫入在 `BEGIN IMMEDIATE` 內核對權限及版本。單機原型將低頻寫入的稿件存成一筆 JSON，沒有跨稿附件共用。讀取清單及排程仍會反序列化所有稿件，正式容量測試須量測含圖長稿、版本數與並行寫入，必要時拆表。
 
-| 實體 | 核心欄位與約束 |
+| 資料 | 約束及用途 |
 | --- | --- |
-| `staff`、`assignments` | 工作人員 ID、角色、稿件、有效期限、撤銷時間。每稿一名有效責任編輯 |
-| `submissions`、`author_keys` | 隨機私有 ID、逐稿公鑰、金鑰版本、狀態、樂觀鎖版本、目前稿版、既刊、AI 揭露、獎勵意向。不建作者會員外鍵 |
-| `revisions`、`assets` | 稿件加序號唯一、父版本、本文、摘要、附件引用與權利資料。附件對外識別須限於稿件範圍，禁止以全域雜湊查別稿是否有同檔 |
-| `threads`、`messages` | 稿版、錨點、可見性、是否必要、待答狀態、回覆角色與內容。內部和對外查詢先套可見性 |
-| `reviews`、`consents` | 版本、審查結論或同意種類、定稿摘要、條款版本、時間。變更後舊同意不能授權新版 |
-| `releases`、`destinations` | 公開 ID、出版版本、root、前根、排程、狀態、Git commit、各目的地嘗試與結果。公開 ID 加出版版本唯一 |
-| `royalty_cases`、`royalty_events` | 公開 ID、資格、凍結標題與摘要、模擬模式、來源識別、事件位置、彙總狀態。不得連到工作人員投票身分 |
-| `challenges`、`operations`、`outbox` | 挑戰期限及已用標記、物件範圍內的操作碼與摘要、事件與目的地唯一鍵、工作租約、下次嘗試及錯誤類別 |
-| `audit_events` | 記錄有權限的工作人員動作、對象、狀態變更及原因碼。作者操作只標示逐稿角色，禁止保存原始請求、完整 IP、金鑰或常用身分 |
+| `staff`、`sessions`、`quotas` | 角色、啟用、加鹽 scrypt 密碼驗證值、選用的 Passkey。權杖只存摘要，八小時到期。限制登入及挑戰頻率 |
+| `invites`、`spent` | 分別記錄未兌換額度摘要與已使用的盲簽訊息摘要。不設收件人或跨表對照 |
+| `papers`、`old_keys` | 隨機私有 ID、唯一逐稿公鑰與 Row。保存舊公鑰摘要以阻擋重用。Row 收納版本、附件、權利、指派、討論、逐稿信箱與發行記錄 |
+| `challenges`、`operations` | 90 秒挑戰，驗證時一次消耗。操作去重以角色或公鑰、稿件、操作 ID 和命令摘要判斷 |
+| `terms`、`audit` | 詞條版本遞增，核准後才可匯出。稽核記錄工作人員、動作、時間、對象與狀態，作者僅標示逐稿角色 |
+| `settings`、`outbox` | 簽發及出版金鑰、停站狀態、租約、提醒去重及工作目的地。整份資料庫與備份皆為私有 |
+| 稿費 | 僅有凍結標題、意向和選用的測試收款人。逐票模擬在記憶體重播，不維護真實帳本 |
 
-## 應用操作草案
+## 可執行的 HTTP 介面
 
-作者端操作使用 S01 的逐稿證明，工作人員端使用獨立工作階段。以下為邏輯路由，禁止將識別碼寫入一般存取紀錄。領款操作不提供正式寫入路由。
+每個來源均提供 `GET /health`。POST 只接受同來源 `application/json`。稿件識別碼不放入 URL。命令為 `{action,id,version,op,data}`，私有 id 和 op 各為 16 個隨機位元組的小寫十六進位編碼。讀取使用 `read`，寫入帶當前 version，初次投稿為 0。seq 代表稿版，number 代表公開版次。
 
-| 介面 | 輸入與結果 |
+| 來源與介面 | 契約 |
 | --- | --- |
-| `POST /challenges`、`POST /submissions` | 初次持有證明、稿件、附件及揭露，回傳收件憑據和首版 ID |
-| `GET /submissions/{id}`、`POST /submissions/{id}/revisions` | 讀取允許範圍，附預期版本新增修訂，回傳版本 ID 和差異 |
-| `POST /submissions/{id}/assignments`、`POST /submissions/{id}/transitions` | 編輯依指派、審查與狀態檢查分派或轉移。作者限撤回等允許動作 |
-| `POST /revisions/{id}/threads`、`POST /threads/{id}/messages`、`POST /threads/{id}/resolve` | 選文、回覆或結案。重新檢查所屬稿件及可見性 |
-| `GET /submissions/{id}/inbox`、`POST /revisions/{id}/consents` | 查收待辦、確認指定定稿及授權版本 |
-| `POST /releases`、`POST /releases/{id}/retractions` | 驗證核准與排程，建立可追蹤的作業，回傳 202 及私有作業 ID |
+| 作者 `GET /api/issuer`、`POST /api/issue` | 取得公鑰，傳入 grant 與 blinded 取得盲簽。此階段不傳稿件或逐稿公鑰 |
+| 作者 `POST /api/challenge`、`POST /api/message` | 取得 nonce 和 expires。送出 `{key,nonce,signature,request}`。request 為命令，簽章涵蓋服務用途、逐稿公鑰、挑戰、到期時間及完整命令 |
+| 作者 `GET /api/glossary` | 只列已核准的目前詞條 |
+| 工作人員 `POST /api/login`、`/api/passkey`、`/api/logout` | 密碼或通行密鑰登入。註冊密鑰須有工作階段。登出撤銷權杖 |
+| 工作人員 `POST /api/overview`、`/api/message` | 以 `X-Tem-Token` 驗證，分別查詢清單或送出命令。管理員僅能查看稿件代號及管理資料 |
+| 閱讀站 | 靜態檔案及健康檢查，沒有投稿或編輯寫入介面 |
 
-建立回傳 201，讀取或同步轉移回傳 200。權限不足的跨稿讀取與不存在物件均回傳 404。已驗證但不允許的同稿操作回傳 403。版本或狀態衝突回傳 409，欄位錯誤回傳 422。寫入要求攜帶操作碼，同範圍同碼同內容回傳原結果，同碼不同內容拒絕。先驗證當次權限，再讀取舊結果。
+命令及各自的資料驗證集中在 [editorial.ts](../packages/editorial.ts)。投稿用 `submit`，分派用 `assign`，接著可用 `comment`、`return`、`reply`、`revise`、`resolve`、`vote`、`accept`、`consent`、`schedule`。工作行程接手後才可能進入 Published。API 範例與預期值可直接參考[整合測試](../tests/workflow.test.ts)。
+
+建立回傳 201，排程及撤稿回傳 202，查詢與同步操作回傳 200。未通過驗證為 401，越權為 403，跨稿與不存在同為 404。版本、狀態或同碼不同內容衝突為 409，欄位錯誤為 422，超額為 429。當前權限通過後，相同操作碼與內容回傳 `duplicate` 確認，須讀回最新狀態。秘密值不因重送而再次顯示。
 
 ## 驗收準備
 
@@ -179,11 +179,14 @@ A 是未發表、含圖片、兩處重複選文、程式碼和數學式的新稿
 
 **T18**　授權不清的舊文不進公開庫。重跑匯入不重複，原始日期、圖片與公式一致，既有稿費不重新評級。
 
-## 目前可交付的驗證證據
+## 本機驗證證據及剩餘工作
 
-| 項目 | 已有依據 | 剩餘工作 |
+| 項目 | 本次執行範圍 | 尚未涵蓋 |
 | --- | --- | --- |
-| T00 | [八個合成欄位關聯案例](privacy.md)及可重跑的 Python 範例 | 真正用戶端、傳輸、備份、改址及支付隱私仍待驗證 |
-| T10 | [規範化樣本和計算結果](publication.md#可重算的最小例子) | 需實作平台驗證器、跨環境與故障測試 |
-| T13 | [指定版本的 v2 原始碼對照](royalty.md) | 事件回放器、合約相容與端到端測試仍待實作 |
-| 其他項目 | 本文件所列驗收設計 | 逐項實作後補測試報告與版本。現階段沒有正式部署、資料遷移或領款操作 |
+| T00 至 T06 | [八組關聯案例](privacy.md)、實際盲簽、挑戰過期、金鑰輪替、工作人員撤權、兩篇合成稿、重複選文、回覆及 72 小時提醒 | 獨立軟體發行、匿名轉送、真人試辦與第三方日誌 |
+| T07 至 T09 | [瀏覽器測試](../tests/browser.ts)驗證桌機和手機版面、Passkey、復原包、程式碼和公式。[整合測試](../tests/workflow.test.ts)另驗圖檔、詞典回滾、連結狀態、改作及撤回 | 完整 Mermaid、真實連結探測、第三方授權人工審查 |
+| T10 至 T12 | macOS 和 Linux 重算 [S10 向量](publication.md#可重算的最小例子)、中斷補登、未授權檔案、Git Bundle 獨立建站、版本更正、撤稿及重試 | 跨管理域同步、清理外部快取與歷史副本 |
+| T13 | [合成事件回放](royalty.md)、兩條登記路徑、評級、改址、撤銷、重組、領取狀態 | 真實 ZK Email、代理合約、代幣與款項 |
+| T14 | [本機演練](local.md)與兩服務 Compose。新目錄復原後能接續審稿，拒絕錯密碼、篡改與過期快照配最新檢查點 | 異地故障、正式網域、維運目標及定時備份策略 |
+| T15 至 T17 | 作者與出版者 Ed25519、批次 Merkle、次數測試、四人 Semaphore 實驗、問答引用與本機動畫匯出 | 鏈上存證、隱藏文章的屬性證明、外部身分發行、真實模型品質與媒體散布 |
+| T18 | 保留[歷史內容規格](extensions.md#s18-舊文遷移) | D01 另案，未讀取、匯入或重發舊稿 |

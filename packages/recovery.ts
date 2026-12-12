@@ -1,0 +1,147 @@
+import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto'
+import { mkdirSync, writeFileSync, readFileSync, existsSync, mkdtempSync, rmSync, renameSync } from 'node:fs'
+import { join, resolve, dirname } from 'node:path'
+import { backup, DatabaseSync } from 'node:sqlite'
+import { zipSync, unzipSync } from 'fflate'
+import { Store, ensure, hour } from './store.ts'
+import { git, here, buildSite } from './publisher.ts'
+import { sha } from './proofs.ts'
+import { canonical } from './shared.ts'
+import { inspect } from './archive.ts'
+
+const marker = Buffer.from('TEM1')
+function encrypt(data: Buffer, password: string) {
+  ensure(password.length >= 16, '備份密碼不足 16 字元')
+  const salt = randomBytes(16),
+    iv = randomBytes(12)
+  const cipher = createCipheriv('aes-256-gcm', scryptSync(password, salt, 32), iv)
+  cipher.setAAD(marker)
+  const body = Buffer.concat([cipher.update(data), cipher.final()])
+  return Buffer.concat([marker, salt, iv, cipher.getAuthTag(), body])
+}
+function decrypt(file: string, password: string) {
+  const bytes = readFileSync(file)
+  ensure(bytes.subarray(0, 4).equals(marker), '無效的備份格式')
+  const cipher = createDecipheriv(
+    'aes-256-gcm',
+    scryptSync(password, bytes.subarray(4, 20), 32),
+    bytes.subarray(20, 32),
+  )
+  cipher.setAAD(marker)
+  cipher.setAuthTag(bytes.subarray(32, 48))
+  return Buffer.concat([cipher.update(bytes.subarray(48)), cipher.final()])
+}
+// A separate copy of the latest checkpoint is needed to detect rollback.
+function checkpoint(db: Store) {
+  return canonical({
+    head: git(here(db), 'rev-parse', 'HEAD'),
+    staff: db.all('SELECT name,role,active,salt,passkey FROM staff ORDER BY name'),
+    papers: db.all('SELECT id,author_key,doc FROM papers ORDER BY id').map((r) => sha(canonical(r))),
+    spent: db.all('SELECT digest FROM spent ORDER BY digest'),
+    invites: db.all('SELECT digest FROM invites ORDER BY digest'),
+    access: db.get('public'),
+  })
+}
+export async function snapshot(db: Store, target: string, password: string) {
+  ensure(!existsSync(target), '備份目的地已存在')
+  ensure(
+    db.papers().every((r) => r.status !== 'Publishing'),
+    '請等出刊完成',
+  )
+  const dir = here(db),
+    tmp = mkdtempSync(join(db.dir, 'backup-'))
+  try {
+    const before = checkpoint(db)
+    inspect(dir, new Set([db.get('public')!]))
+    ensure(!git(dir, 'status', '--porcelain'), '出版庫有待處理變更')
+    ensure(!db.one("SELECT 1 FROM outbox WHERE dest='retract' AND state<>'done'"), '請先完成撤稿同步')
+    await backup(db.db, join(tmp, 'data'))
+    git(dir, 'bundle', 'create', resolve(tmp, 'history'), 'main', 'HEAD')
+    const mark = checkpoint(db)
+    ensure(before === mark, '資料異動，請重試')
+    const pack = encrypt(
+      Buffer.from(
+        zipSync({ db: readFileSync(join(tmp, 'data')), bundle: readFileSync(join(tmp, 'history')) }),
+      ),
+      password,
+    )
+    const gate = encrypt(
+      Buffer.from(JSON.stringify({ at: db.clock(), fingerprint: sha(mark), digest: sha(pack) })),
+      password,
+    )
+    mkdirSync(dirname(target), { recursive: true })
+    writeFileSync(target, pack, { mode: 0o600, flag: 'wx' })
+    writeFileSync(target + '.checkpoint', gate, { mode: 0o600, flag: 'wx' })
+    return sha(pack)
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+}
+export function recover(target: string, archive: string, latest: string, password: string) {
+  ensure(!existsSync(target), '拒絕覆蓋現有執行環境')
+  const record = JSON.parse(decrypt(latest, password).toString())
+  ensure(sha(readFileSync(archive)) === record.digest, '備份與最新處置紀錄不符，停止復原')
+  const data = unzipSync(decrypt(archive, password))
+  const tmp = mkdtempSync(resolve(dirname(target), 'restore-'))
+  try {
+    writeFileSync(join(tmp, 'journal.db'), data.db, { mode: 0o600 })
+    const raw = new DatabaseSync(join(tmp, 'journal.db'), { readOnly: true })
+    try {
+      ensure(raw.prepare('PRAGMA integrity_check').get()?.integrity_check === 'ok')
+    } finally {
+      raw.close()
+    }
+    writeFileSync(join(tmp, 'history.bundle'), data.bundle)
+    git(tmp, 'clone', '--no-local', '--quiet', resolve(tmp, 'history.bundle'), 'library')
+    git(join(tmp, 'library'), 'remote', 'remove', 'origin')
+    rmSync(join(tmp, 'history.bundle'))
+    const db = new Store(tmp)
+    try {
+      ensure(record.fingerprint === sha(checkpoint(db)), '處置或權限不一致')
+      inspect(here(db), new Set([db.get('public')!]))
+      db.tx(() => {
+        db.run('DELETE FROM sessions')
+        db.run('DELETE FROM challenges')
+        db.set('worker', '0')
+        db.set('restored', 'hold')
+        db.run("UPDATE outbox SET state='pending',until_at=0 WHERE state='running'")
+      })
+    } finally {
+      db.close()
+    }
+    renameSync(tmp, target)
+  } catch (e) {
+    rmSync(tmp, { force: true, recursive: true })
+    throw e
+  }
+}
+export function resume(db: Store) {
+  ensure(db.get('restored') === 'hold', '此環境並未等待復原確認')
+  inspect(here(db), new Set([db.get('public')!]))
+  buildSite(db)
+  db.set('restored', 'checked')
+}
+export function purge(db: Store, days: number, apply = false) {
+  ensure(Number.isSafeInteger(days) && days >= 1, '請明確指定保留天數')
+  const candidates = db
+    .papers()
+    .filter(
+      (r) =>
+        !r.releases.length &&
+        ['Rejected', 'Withdrawn'].includes(r.status) &&
+        r.updated < db.clock() - days * 24 * hour,
+    )
+  if (apply)
+    db.tx(() => {
+      for (const r of candidates) {
+        const key = db.getPaper(r.id)!.key
+        db.run('INSERT OR IGNORE INTO old_keys VALUES(?)', sha(key))
+        db.run('DELETE FROM papers WHERE id=?', r.id)
+        db.run('DELETE FROM audit WHERE id=?', r.id)
+        db.run('DELETE FROM outbox WHERE id=?', r.id)
+        db.run('DELETE FROM operations WHERE scope LIKE ?', '%/' + r.id)
+        db.run('DELETE FROM settings WHERE k LIKE ?', 'author/' + r.id + '/%')
+      }
+    })
+  return { candidates: candidates.length, applied: apply }
+}

@@ -1,0 +1,655 @@
+import { useEffect, useState } from 'react'
+import { createRoot } from 'react-dom/client'
+import { startRegistration, startAuthentication } from '@simplewebauthn/browser'
+import {
+  ArrowLeft,
+  ArrowRight,
+  RefreshCw,
+  KeyRound,
+  Search,
+  BookOpen,
+  ClipboardCheck,
+  LogOut,
+  ListChecks,
+} from 'lucide-react'
+import { statuses, roles, type Row, type Staff, type Term, eligibility } from '../packages/shared.ts'
+import { selectSources } from '../packages/selector.ts'
+import { download } from './keys.ts'
+import { Reading, Field, Shell, post, useTask, command, Status, date, type Run } from './ui.tsx'
+
+type Dashboard = {
+  staff: Staff
+  people: Staff[]
+  rows: (Row & { title: string; seq: number })[]
+  terms: Term[]
+  notifications: { id: string; message: string; due: number }[]
+  reports: { k: string; state: string }[]
+  audit: { at: number; actor: string; action: string; state: string }[]
+}
+function Admin({ db, run, invite }: { db: Dashboard; run: Run; invite: string }) {
+  const [name, setName] = useState(''),
+    [password, pw] = useState(''),
+    [role, setRole] = useState<Staff['role']>('reviewer'),
+    [active, enable] = useState(true)
+  return (
+    <div className="columns">
+      <section className="card">
+        <h2>帳號與權限</h2>
+        {db.people.map((s) => (
+          <div key={s.name} className="accountline">
+            <b>{s.name}</b>
+            <small>
+              {s.role} · {s.active ? '有效' : '停用'}
+            </small>
+            <button
+              disabled={db.staff.name === s.name}
+              onClick={() => {
+                setName(s.name)
+                setRole(s.role)
+                enable(s.active)
+                pw('')
+              }}
+            >
+              管理
+            </button>
+          </div>
+        ))}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            run('staff', { name, role, active, ...(password ? { password } : {}) })
+            pw('')
+          }}
+        >
+          <Field label="帳號">
+            <input
+              required
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="英文字母開頭，3 到 32 字元"
+            />
+          </Field>
+          <Field label="角色">
+            <select value={role} onChange={(e) => setRole(e.target.value as Staff['role'])}>
+              {roles.map((r) => (
+                <option key={r}>{r}</option>
+              ))}
+            </select>
+          </Field>
+          <Field label="新密碼" hint="新增或復原時填寫。更改密碼會撤銷通行密鑰。">
+            <input
+              minLength={12}
+              type="password"
+              autoComplete="new-password"
+              value={password}
+              onChange={(e) => pw(e.target.value)}
+            />
+          </Field>
+          <label>
+            <input type="checkbox" checked={active} onChange={(e) => enable(e.target.checked)} /> 啟用帳號　
+          </label>
+          <button>儲存權限</button>
+        </form>
+        <h2>逐稿權限</h2>
+        {db.rows.map((r) => (
+          <div className="accountline" key={r.id}>
+            <b>{r.id.slice(0, 8)}</b>
+            <select
+              aria-label="移交編輯"
+              value={r.editor}
+              onChange={(e) => run('transfer', { row: r, to: e.target.value })}
+            >
+              {db.people
+                .filter((a) => a.active && a.role === 'editor')
+                .map((s) => (
+                  <option key={s.name}>{s.name}</option>
+                ))}
+            </select>
+            <button onClick={() => run('lock', { row: r, locked: !r.locked })}>
+              {r.locked ? '恢復' : '停權'}
+            </button>
+          </div>
+        ))}
+      </section>
+      <aside className="rail">
+        <section className="card">
+          <h2>單次匿名額度</h2>
+          <p>僅顯示一次，不記錄領取者。</p>
+          <button onClick={() => run('invite')}>產生額度</button>
+          <p className="digest">{invite}</p>
+        </section>
+        <section className="card">
+          <h2>背景工作</h2>
+          {db.reports.length ? (
+            db.reports.map((j) => (
+              <p key={j.k}>
+                {j.k}
+                <button onClick={() => run('retry', { job: j.k })}>重試</button>
+              </p>
+            ))
+          ) : (
+            <small>沒有失敗工作</small>
+          )}
+        </section>
+        <section className="card">
+          <h2>操作紀錄</h2>
+          {db.audit.map((log, i) => (
+            <p key={i}>
+              <small>
+                {date(log.at)} · {log.actor}
+              </small>
+              <br />
+              {log.action} {log.state}
+            </p>
+          ))}
+        </section>
+      </aside>
+    </div>
+  )
+}
+function Decisions({ db, r, run, result }: { db: Dashboard; r: Row; run: Run; result: string }) {
+  const [reviewers, assign] = useState(r.reviewers),
+    [when, schedule] = useState(''),
+    [reason, note] = useState('')
+  const [level, vote] = useState('20,80'),
+    [route, setRoute] = useState('mail')
+  const s = r.status
+  const editor = db.staff.role === 'editor'
+  const open = r.threads.filter((t) => t.required && t.state !== 'resolved')
+  const eligible = eligibility(r.revision) === '可模擬評級'
+  const reviewersAvailable = db.people.filter((p) => p.role === 'reviewer' && p.active)
+  return (
+    <section className="card decisions">
+      <h2>
+        <ClipboardCheck /> {editor ? '責任編輯' : '審查結論'}
+      </h2>
+      <p className="meta">
+        {r.votes.length} 位已同意 · {open.length} 項必要意見未結案
+      </p>
+      {r.reason && <blockquote>{r.reason}</blockquote>}
+      {!editor && s === 'InReview' && (
+        <button
+          className="primary wide"
+          disabled={!!open.length || r.votes.includes(db.staff.name)}
+          onClick={() => run('vote')}
+        >
+          同意本版出刊
+        </button>
+      )}
+      {editor && ['Submitted', 'Delayed', 'Revised', 'InReview', 'ChangesRequested'].includes(s) && (
+        <>
+          <details open={s !== 'InReview'}>
+            <summary>指派與移除審稿人</summary>
+            {reviewersAvailable.map((t) => (
+              <label className="tick" key={t.name}>
+                <input
+                  type="checkbox"
+                  checked={reviewers.includes(t.name)}
+                  onChange={(e) =>
+                    assign(e.target.checked ? [...reviewers, t.name] : reviewers.filter((n) => n !== t.name))
+                  }
+                />{' '}
+                {t.name}
+              </label>
+            ))}
+            <button
+              className="wide"
+              disabled={!reviewers.length}
+              onClick={() => run('assign', { reviewers })}
+            >
+              {s === 'Revised' ? '交回重審' : '確認指派'}
+            </button>
+          </details>
+          {s === 'InReview' && (
+            <>
+              <button className="wide" onClick={() => run('return')}>
+                要求修訂
+              </button>
+              <button
+                className="primary wide"
+                disabled={!!open.length || !r.votes.length}
+                onClick={() => run('accept')}
+              >
+                核准定稿
+              </button>
+            </>
+          )}
+          {['Submitted', 'InReview'].includes(s) && (
+            <details>
+              <summary>延遲或退稿</summary>
+              <textarea value={reason} placeholder="給作者的說明" onChange={(e) => note(e.target.value)} />
+              <button onClick={() => run('delay', { reason, followUp: Date.now() + 72 * 3600_000 })}>
+                延遲三天
+              </button>{' '}
+              {s === 'InReview' && (
+                <button
+                  className="danger"
+                  onClick={() => window.confirm('確認退稿？') && run('reject', { reason })}
+                >
+                  退稿
+                </button>
+              )}
+            </details>
+          )}
+        </>
+      )}
+      {editor &&
+        s === 'Accepted' &&
+        (r.consent ? (
+          <>
+            <p>作者已同意定稿及 CC BY-SA 4.0</p>
+            <Field label="預定出刊時間（台北）">
+              <input type="datetime-local" value={when} onChange={(e) => schedule(e.target.value)} />
+            </Field>
+            <button
+              className="primary wide"
+              onClick={() => run('schedule', { when: when ? Date.parse(when + '+08:00') : 0 })}
+            >
+              {when ? '排程出刊' : '立即出刊'}
+            </button>
+          </>
+        ) : (
+          <p>等待作者確認定稿。</p>
+        ))}
+      {editor && ['Scheduled', 'Accepted'].includes(s) && (
+        <button className="wide" onClick={() => run('cancel')}>
+          取消核准
+        </button>
+      )}
+      {s === 'Scheduled' && <p>排定 {date(r.scheduled)} 出刊</p>}
+      {s === 'Published' && (
+        <>
+          <a
+            href={
+              'http://' + location.hostname + ':' + (Number(location.port) + 1) + '/read/' + r.article + '/'
+            }
+            target="_blank"
+            rel="noreferrer"
+          >
+            查看出刊頁 ↗
+          </a>
+          {editor && eligible && (
+            <details>
+              <summary>模擬稿費 v2</summary>
+              <small>離線假資料 · 正式領款暫緩</small>
+              <p className="digest">{r.fixtureRecipient ?? '等待作者確認合成地址'}</p>
+              <Field label="登記方式">
+                <select value={route} onChange={(e) => setRoute(e.target.value)}>
+                  <option value="mail">合成憑證</option>
+                  <option value="admin">管理員</option>
+                </select>
+              </Field>
+              <Field label="評級（逗號分隔）">
+                <input value={level} onChange={(e) => vote(e.target.value)} />
+              </Field>
+              {[false, true].map((claim) => (
+                <button
+                  key={String(claim)}
+                  onClick={() =>
+                    run('simulation', { levels: level.split(',').filter(Boolean).map(Number), route, claim })
+                  }
+                >
+                  {claim ? '模擬領取' : '計算評級'}
+                </button>
+              ))}
+              <p>{result}</p>
+            </details>
+          )}
+          {editor && (
+            <details>
+              <summary>官方內容工作</summary>
+              <small>僅供已授權的本機草案</small>
+              {!r.consent?.permissions.length && <p>作者未開放官方改作</p>}
+              {r.consent?.permissions.map((kind) => (
+                <button key={kind} onClick={() => run('adapt', { kind })}>
+                  建立{kind}草案
+                </button>
+              ))}
+              {r.adaptations
+                .filter((j) => j.root === r.revision.root)
+                .map((j) => (
+                  <div key={j.id}>
+                    <p>
+                      {j.kind} · {j.state}
+                    </p>
+                    <pre>{j.content}</pre>
+                    {j.state === 'pending' && (
+                      <button onClick={() => run('selectMedia', { kind: j.kind, job: j.id })}>
+                        使用裝置端 AI 選段
+                      </button>
+                    )}
+                    {j.state === 'pending' && (
+                      <button
+                        onClick={() =>
+                          window.confirm('已取得所有素材的對應權利？') &&
+                          run('approveMedia', { kind: j.kind, job: j.id, rights: true })
+                        }
+                      >
+                        核准本機草案
+                      </button>
+                    )}
+                    {j.state === 'approved' && (
+                      <button
+                        onClick={() =>
+                          window.confirm('再次核對本版素材權利後匯出？') &&
+                          run('exportMedia', { kind: j.kind, job: j.id, rights: true })
+                        }
+                      >
+                        匯出本機作品
+                      </button>
+                    )}
+                  </div>
+                ))}
+            </details>
+          )}
+        </>
+      )}
+      {editor && r.releases.length > 0 && s !== 'Retracted' && (
+        <details>
+          <summary>更正與撤稿</summary>
+          <textarea aria-label="更正或撤稿原因" value={reason} onChange={(e) => note(e.target.value)} />
+          {s === 'Published' && <button onClick={() => run('correct', { summary: reason })}>開啟更正</button>}
+          <button
+            className="danger"
+            onClick={() => window.confirm('撤稿後主站將顯示原因。繼續？') && run('retract', { reason })}
+          >
+            確認撤稿
+          </button>
+        </details>
+      )}
+    </section>
+  )
+}
+
+function Desk() {
+  const [db, setDb] = useState<Dashboard | null>(null),
+    [row, load] = useState<Row | null>(null)
+  const [name, user] = useState(''),
+    [password, pw] = useState(''),
+    [query, search] = useState(''),
+    [result, show] = useState(''),
+    [invite, setInvite] = useState(''),
+    [status, filter] = useState('')
+  const [token, auth] = useState(() => sessionStorage.getItem('tem.staff') ?? '')
+  const { task, alert, busy, setNotice } = useTask()
+  function clear() {
+    sessionStorage.clear()
+    auth('')
+    setDb(null)
+    load(null)
+    setInvite('')
+  }
+  async function refresh(t: string, current?: Row | null) {
+    try {
+      setDb(await post<Dashboard>('overview', {}, t))
+      if (current) load(await post<Row>('message', command('read', current), t))
+    } catch (e) {
+      load(null)
+      if (e instanceof Error && e.message === '請重新登入') clear()
+      throw e
+    }
+  }
+  useEffect(() => {
+    if (token) task(() => refresh(token))
+  }, [])
+  const login = async (t: string) => {
+    await refresh(t)
+    auth(t)
+    sessionStorage.setItem('tem.staff', t)
+    pw('')
+  }
+  function key(enroll = false) {
+    task(async () => {
+      const body = { name: db?.staff.name ?? name, action: enroll ? 'enroll' : 'authenticate' }
+      const opt = await post<
+        Parameters<typeof startRegistration>[0]['optionsJSON'] &
+          Parameters<typeof startAuthentication>[0]['optionsJSON']
+      >('passkey', body, token)
+      const response = enroll
+        ? await startRegistration({ optionsJSON: opt })
+        : await startAuthentication({ optionsJSON: opt })
+      const info = await post<{ token: string }>(
+        'passkey',
+        { ...body, challenge: opt.challenge, response },
+        token,
+      )
+      if (!enroll) await login(info.token)
+      else setNotice('已設定通行密鑰')
+    })
+  }
+  const run: Run = (action, payload = {}) =>
+    task(async () => {
+      const { row: target, ...data } = payload
+      if (action === 'selectMedia') {
+        const job = row?.adaptations.find((j) => j.id === data.job && j.state === 'pending')
+        if (!job) throw Error('請重新確認草案')
+        const lines = job.content.split('\n')
+        const chosen = await selectSources(
+          'Choose the most useful passages to explain ' + lines[0],
+          lines.slice(1),
+          3,
+        )
+        if (!chosen?.length) throw Error('裝置端模型不可用或缺少合適段落，保留原草案')
+        data.indices = chosen
+      }
+      const info = await post<{
+        invite?: string
+        status: string
+        units: string
+        count: number
+        filename?: string
+        content: string
+      }>('message', command(action, (target as Row) ?? row, data), token)
+      if (info.invite) setInvite(info.invite)
+      if (info.filename) download(info.filename, info.content)
+      if (action === 'simulation')
+        show(info.status + ' · ' + info.count + ' 票 · ' + info.units + ' 最小單位')
+      else setNotice('已更新')
+      await refresh(token, row)
+    })
+  if (!db)
+    return (
+      <Shell staff>
+        {alert}
+        <div className="login">
+          <section>
+            <div className="eyebrow">TAIPEI ETHEREUM MEETUP　 /　 DESK</div>
+            <h1>編輯室</h1>
+            <p>從第一則建議，到最後一次校對。</p>
+            <div className="motif" aria-hidden="true">
+              {Array.from({ length: 7 }, (_, i) => (
+                <i
+                  key={i}
+                  style={{ transform: 'translate(' + i * 18 + 'px,' + i * 7 + 'px) rotate(-27deg)' }}
+                />
+              ))}
+            </div>
+          </section>
+          <form
+            className="card"
+            onSubmit={(e) => {
+              e.preventDefault()
+              task(async () => login((await post<{ token: string }>('login', { name, password })).token))
+            }}
+          >
+            <h2>工作人員登入</h2>
+            <Field label="帳號">
+              <input required autoComplete="username" value={name} onChange={(e) => user(e.target.value)} />
+            </Field>
+            <Field label="密碼">
+              <input
+                type="password"
+                required
+                autoComplete="current-password"
+                value={password}
+                onChange={(e) => pw(e.target.value)}
+              />
+            </Field>
+            <button className="primary wide" disabled={busy}>
+              登入 <ArrowRight />
+            </button>
+            <button type="button" className="wide" onClick={() => key()}>
+              <KeyRound /> 使用通行密鑰
+            </button>
+          </form>
+        </div>
+      </Shell>
+    )
+  const list = db.rows.filter(
+    (r) => (!status || r.status === status) && r.title.toLowerCase().includes(query.toLowerCase()),
+  )
+  const session = db
+  return (
+    <Shell
+      staff
+      tools={
+        <>
+          <button className="quiet" title="設定通行密鑰" onClick={() => key(true)}>
+            <KeyRound />
+            {db.staff.name}
+          </button>
+          <button
+            onClick={() =>
+              task(async () => {
+                await post('logout', {}, token)
+                clear()
+              })
+            }
+          >
+            <LogOut /> 登出
+          </button>
+        </>
+      }
+    >
+      {alert}
+      <div className="heading">
+        <div>
+          {row ? (
+            <button
+              className="quiet"
+              onClick={() => {
+                load(null)
+                show('')
+              }}
+            >
+              <ArrowLeft /> 稿件清單
+            </button>
+          ) : (
+            <p className="eyebrow">TEM / {db.staff.role.toUpperCase()}</p>
+          )}
+          <h1>
+            {row ? (
+              <>
+                審稿工作區 <Status r={row} />
+              </>
+            ) : db.staff.role === 'admin' ? (
+              '平台管理'
+            ) : (
+              '稿件清單'
+            )}
+          </h1>
+        </div>
+        <button onClick={() => task(() => refresh(token, row))}>
+          <RefreshCw /> 更新
+        </button>
+      </div>
+      {db.staff.role === 'admin' ? (
+        <Admin db={db} run={run} invite={invite} />
+      ) : row ? (
+        <Reading
+          key={row.id + row.revision.seq}
+          r={row}
+          terms={db.terms}
+          staff={db.staff}
+          run={run}
+          extra={<Decisions key={row.version} db={db} r={row} run={run} result={result} />}
+        />
+      ) : (
+        <div className="columns">
+          <section className="paper">
+            <div className="toolbar">
+              <div className="inline">
+                <Search />
+                <input placeholder="搜尋標題" value={query} onChange={(e) => search(e.target.value)} />
+              </div>
+              <select value={status} aria-label="狀態" onChange={(e) => filter(e.target.value)}>
+                <option value="">全部狀態</option>
+                {Object.entries(statuses).map(([k, l]) => (
+                  <option key={k} value={k}>
+                    {l}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {!list.length && (
+              <div className="empty">
+                <BookOpen />
+                <h2>沒有符合的稿件</h2>
+                <p>收件或完成指派後，稿件會出現在這裡。</p>
+              </div>
+            )}
+            {list.map((r) => (
+              <button className="entry row" key={r.id} onClick={() => task(() => refresh(token, r))}>
+                <div>
+                  <small>
+                    第 {r.seq} 版　·　{date(r.updated)}
+                  </small>
+                  <h2>{r.title}</h2>
+                </div>
+                <Status r={r} />
+                <ArrowRight />
+              </button>
+            ))}
+          </section>
+          <aside className="rail">
+            <section className="card">
+              <h2>
+                <ListChecks /> 工作提醒
+              </h2>
+              {!db.notifications.length && <small>目前沒有新提醒</small>}
+              {db.notifications.slice(0, 10).map((n, i) => (
+                <button
+                  className="update"
+                  key={i}
+                  onClick={() =>
+                    task(() =>
+                      refresh(
+                        token,
+                        session.rows.find((r) => r.id === n.id),
+                      ),
+                    )
+                  }
+                >
+                  <small>{date(n.due)}</small>
+                  {n.message}
+                </button>
+              ))}
+            </section>
+            {db.staff.role === 'editor' && (
+              <section className="card">
+                <h2>共享詞典</h2>
+                {!db.terms.length && <small>尚無提案</small>}
+                {db.terms.map((t) => (
+                  <div key={t.version}>
+                    <p>
+                      {t.from} → {t.to}
+                    </p>
+                    <small>
+                      {t.context} · v{t.version}
+                    </small>
+                    <button
+                      onClick={() => run(t.approved ? 'termRevert' : 'termApproval', { version: t.version })}
+                    >
+                      {t.approved ? '回復上一版' : '核准譯名'}
+                    </button>
+                  </div>
+                ))}
+              </section>
+            )}
+          </aside>
+        </div>
+      )}
+    </Shell>
+  )
+}
+createRoot(document.getElementById('root')!).render(<Desk />)
