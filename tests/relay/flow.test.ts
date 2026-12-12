@@ -95,7 +95,7 @@ function launch() {
 }
 
 test('two author profiles submit three papers through the isolated relay, then recover, revise, sign and publish', async (t) => {
-  const { origin, db, parent, grants, flows, received, logBytes } = await fixture(t)
+  const { origin, db, parent, grants, flows, received, logBytes, issuerId } = await fixture(t)
   const browser = await launch()
   const submissions: { key: string; request: Action; nonce: string; profile: string }[] = []
   const profiles = ['PROFILE_CANARY_ONE', 'PROFILE_CANARY_TWO']
@@ -230,9 +230,9 @@ test('two author profiles submit three papers through the isolated relay, then r
   absent(contents(db), hidden)
   const file = join(parent, 'checkpoint.tem')
   const pass = secret()
-  await snapshot(db, file, pass)
+  const digest = await snapshot(db, file, pass)
   const output = join(parent, 'restored')
-  recover(output, file, file + '.checkpoint', pass)
+  recover(output, file, file + '.checkpoint', pass, { digest, issuerId })
   const restored = new Store(output)
   try {
     absent(contents(restored), hidden)
