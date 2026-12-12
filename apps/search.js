@@ -7,7 +7,7 @@ const clear = document.querySelector('#clear'),
 const entries = document.querySelector('#entries')
 const rows = entries.getElementsByClassName('entry')
 const terms = new Intl.Segmenter('zh-TW', { granularity: 'word' })
-let data = window.temData,
+let data,
   prior = '',
   generation = 0
 function reset() {
@@ -25,7 +25,7 @@ function same(a, b) {
   return a.index.length === b.index.length && a.index.every((e, i) => e.root === b.index[i].root)
 }
 function updateCatalog(fresh) {
-  const changed = !same(data, fresh)
+  const changed = !data || !same(data, fresh)
   data = fresh
   if (!changed) return false
   reset()
@@ -49,6 +49,9 @@ function updateCatalog(fresh) {
   document.querySelector('.list-title span').textContent = links.length + ' 篇'
   return true
 }
+// The HTML and the data script can straddle a site promotion. Establish
+// the rendered snapshot before using equality to skip later DOM updates.
+updateCatalog(window.temData)
 async function search(ask, version) {
   const q = input.value.toLowerCase().trim()
   const snapshot = await current()

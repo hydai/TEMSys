@@ -609,6 +609,18 @@ try {
   await refreshList('', '0 篇')
   assert.equal(await catalog.locator('.entry').count(), 0)
   await visible(catalog, '還沒有已出刊的文章。')
+  // The HTML was already fetched when a release replaced both search resources.
+  live.index = [next]
+  await catalog.route('**/search-data.js', (route) =>
+    route.fulfill({ contentType: 'text/javascript', body: 'window.temData=' + JSON.stringify(live) }),
+  )
+  await catalog.reload()
+  await filter.fill('新文章')
+  await catalog.locator('.entry h2').filter({ hasText: '新文章' }).waitFor()
+  await filter.fill('')
+  await visible(catalog, '1 篇')
+  assert.deepEqual(await catalog.locator('.entry h2').allTextContents(), ['新文章'])
+
   // The parked draft still has its own key and credit. Open it in two
   // author tabs, then make prior publication mandatory while one tab is stale.
   await second.getByLabel(/已檢查內文/).check()
