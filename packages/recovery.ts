@@ -39,6 +39,12 @@ function decrypt(file: string, password: string) {
   cipher.setAuthTag(bytes.subarray(32, 48))
   return Buffer.concat([cipher.update(bytes.subarray(48)), cipher.final()])
 }
+function quarantineStamp(db: DatabaseSync) {
+  // Read both keys in one statement so a second hold cannot look unchanged.
+  return canonical(
+    db.prepare("SELECT k,v FROM settings WHERE k IN ('quarantine','quarantine-id') ORDER BY k").all(),
+  )
+}
 // A separate copy of the latest checkpoint is needed to detect rollback.
 function checkpoint(db: Store, head = mainTip(db)) {
   return canonical({
@@ -61,6 +67,7 @@ export async function snapshot(db: Store, target: string, password: string) {
   try {
     const tip = mainTip(db)
     const before = checkpoint(db, tip)
+    const quarantine = quarantineStamp(db.db)
     verifyLibrary(db)
     ensure(!git(dir, 'status', '--porcelain'), '出版庫有待處理變更')
     ensure(!db.one("SELECT 1 FROM outbox WHERE dest='retract' AND state<>'done'"), '請先完成撤稿同步')
@@ -73,12 +80,13 @@ export async function snapshot(db: Store, target: string, password: string) {
     ensure(git(repo, 'rev-parse', 'HEAD') === tip, '備份套件版本不符')
     const ledger = new DatabaseSync(join(tmp, 'data'), { readOnly: true })
     try {
+      ensure(quarantineStamp(ledger) === quarantine, '資料異動，請重試')
       verifyHistory(db, repo, tip, ledger)
     } finally {
       ledger.close()
     }
     const mark = checkpoint(db)
-    ensure(before === mark, '資料異動，請重試')
+    ensure(before === mark && quarantineStamp(db.db) === quarantine, '資料異動，請重試')
     const pack = encrypt(
       Buffer.from(
         zipSync({ db: readFileSync(join(tmp, 'data')), bundle: readFileSync(join(tmp, 'history')) }),
@@ -86,12 +94,22 @@ export async function snapshot(db: Store, target: string, password: string) {
       password,
     )
     const gate = encrypt(
-      Buffer.from(JSON.stringify({ at: db.clock(), fingerprint: sha(mark), digest: sha(pack) })),
+      Buffer.from(JSON.stringify({ at: db.clock(), fingerprint: sha(mark), digest: sha(pack), quarantine })),
       password,
     )
     mkdirSync(dirname(target), { recursive: true })
     writeFileSync(target, pack, { mode: 0o600, flag: 'wx' })
-    writeFileSync(target + '.checkpoint', gate, { mode: 0o600, flag: 'wx' })
+    try {
+      // Serialize only the final checkpoint with emergency hold requests,
+      // leaving the large archive write outside the SQLite writer lock.
+      db.tx(() => {
+        ensure(quarantineStamp(db.db) === quarantine, '資料異動，請重試')
+        writeFileSync(target + '.checkpoint', gate, { mode: 0o600, flag: 'wx' })
+      })
+    } catch (error) {
+      rmSync(target, { force: true })
+      throw error
+    }
     return sha(pack)
   } finally {
     rmSync(tmp, { recursive: true, force: true })
@@ -118,6 +136,11 @@ export function recover(target: string, archive: string, latest: string, passwor
     const db = new Store(tmp)
     try {
       ensure(record.fingerprint === sha(checkpoint(db)), '處置或權限不一致')
+      // Older authenticated checkpoints only have the fingerprint and pack digest.
+      ensure(
+        record.quarantine === undefined || record.quarantine === quarantineStamp(db.db),
+        '暫停紀錄不一致',
+      )
       db.tx(() => {
         db.run('DELETE FROM sessions')
         db.run('DELETE FROM challenges')
@@ -149,25 +172,24 @@ export function resume(db: Store) {
 }
 export function purge(db: Store, days: number, apply = false) {
   ensure(Number.isSafeInteger(days) && days >= 1, '請明確指定保留天數')
-  const candidates = db
-    .papers()
-    .filter(
-      (r) =>
-        !r.releases.length &&
-        ['Rejected', 'Withdrawn'].includes(r.status) &&
-        r.updated < db.clock() - days * 24 * hour,
-    )
-  if (apply)
-    db.tx(() => {
-      for (const r of candidates) {
-        const key = db.getPaper(r.id)!.key
-        db.run('INSERT OR IGNORE INTO old_keys VALUES(?)', sha(key))
-        db.run('DELETE FROM papers WHERE id=?', r.id)
-        db.run('DELETE FROM audit WHERE id=?', r.id)
-        db.run('DELETE FROM outbox WHERE id=?', r.id)
-        db.run('DELETE FROM operations WHERE scope LIKE ?', '%/' + r.id)
-        db.run('DELETE FROM settings WHERE k LIKE ?', 'author/' + r.id + '/%')
-      }
-    })
-  return { candidates: candidates.length, applied: apply }
+  function candidates() {
+    const cutoff = db.clock() - days * 24 * hour
+    return db
+      .papers()
+      .filter((r) => !r.releases.length && ['Rejected', 'Withdrawn'].includes(r.status) && r.updated < cutoff)
+  }
+  if (!apply) return { candidates: candidates().length, applied: false }
+  return db.tx(() => {
+    const expired = candidates()
+    for (const r of expired) {
+      const key = db.getPaper(r.id)!.key
+      db.run('INSERT OR IGNORE INTO old_keys VALUES(?)', sha(key))
+      db.run('DELETE FROM papers WHERE id=?', r.id)
+      db.run('DELETE FROM audit WHERE id=?', r.id)
+      db.run('DELETE FROM outbox WHERE id=?', r.id)
+      db.run('DELETE FROM operations WHERE scope LIKE ?', '%/' + r.id)
+      db.run('DELETE FROM settings WHERE k LIKE ?', 'author/' + r.id + '/%')
+    }
+    return { candidates: expired.length, applied: true }
+  })
 }

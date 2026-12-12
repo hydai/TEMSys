@@ -532,6 +532,55 @@ test('backups require the checked out main branch even with a valid signed catal
   assert.ok(!existsSync(path) && !existsSync(path + '.checkpoint'))
 })
 
+test('a new or repeated emergency hold invalidates an in-flight backup', async (t) => {
+  const { db, tmp, dir } = await fixture(t)
+  buildSite(db)
+  const operator = new Store(dir, db.clock)
+  t.after(() => operator.close())
+  const path = join(tmp, 'held.tem')
+  const pass = 'test only recovery secret'
+  const all = db.all.bind(db)
+  for (const initial of [undefined, 'hold']) {
+    assert.equal(db.get('quarantine'), initial)
+    const id = randomID()
+    // Stop the site from a second connection during the final checkpoint,
+    // after the SQLite copy and its Git bundle have been created.
+    db.all = (sql, ...args) => {
+      if (
+        sql.includes('FROM staff ORDER BY name') &&
+        readdirSync(dir).some((name) => name.startsWith('backup-') && existsSync(join(dir, name, 'history')))
+      ) {
+        db.all = all
+        operator.tx(() => {
+          operator.set('quarantine', 'hold')
+          operator.set('quarantine-id', id)
+        })
+      }
+      return all(sql, ...args)
+    }
+    await assert.rejects(snapshot(db, path, pass), /資料異動/)
+    assert.equal(db.get('quarantine-id'), id)
+    assert.ok(!existsSync(path) && !existsSync(path + '.checkpoint'))
+  }
+  const tx = db.tx.bind(db)
+  db.tx = <T>(fn: () => T) => {
+    db.tx = tx
+    assert.ok(existsSync(path))
+    operator.set('quarantine-id', randomID())
+    return tx(fn)
+  }
+  await assert.rejects(snapshot(db, path, pass), /資料異動/)
+  assert.ok(!existsSync(path) && !existsSync(path + '.checkpoint'))
+  await snapshot(db, path, pass)
+  const target = join(tmp, 'restored')
+  recover(target, path, path + '.checkpoint', pass)
+  const restored = new Store(target, db.clock)
+  t.after(() => restored.close())
+  resume(restored)
+  assert.equal(restored.get('quarantine'), 'hold')
+  assert.equal(restored.get('quarantine-id'), db.get('quarantine-id'))
+})
+
 test('each restored installation reconciles its mirror even when the same tip was delivered', async (t) => {
   const { db, tmp, ready } = await fixture(t)
   ready()
@@ -594,6 +643,29 @@ test('encrypted independent recovery holds sessions and refuses tampering, rollb
   writeFileSync(path, bytes)
   assert.throws(() => recover(target + '2', path, path + '.checkpoint', pass))
 })
+test('purge checks the retention cutoff after acquiring the deletion lock', async (t) => {
+  const { db, dir, submit, run, author, tick, users, action, id } = await fixture(t)
+  submit()
+  run(author, 'withdraw')
+  tick(3 * 24 * hour)
+  assert.equal(purge(db, 2).candidates, 1)
+  const operator = new Store(dir, db.clock)
+  t.after(() => operator.close())
+  const tx = db.tx.bind(db)
+  db.tx = <T>(fn: () => T) => {
+    db.tx = tx
+    staffAction(operator, users.keeper, action('lock', { locked: true }))
+    return tx(fn)
+  }
+  assert.deepEqual(purge(db, 2, true), { candidates: 0, applied: true })
+  assert.equal(db.getPaper(id)?.row.updated, db.clock())
+  assert.ok(db.one("SELECT 1 FROM audit WHERE action='lock' AND id=?", id))
+  assert.ok(!db.one('SELECT 1 FROM old_keys WHERE digest=?', sha(author.key)))
+  tick(3 * 24 * hour)
+  assert.equal(purge(db, 2, true).candidates, 1)
+  assert.equal(db.getPaper(id), undefined)
+})
+
 test('publishing, review and wallet simulation have separate lifetimes', async (t) => {
   const { db, submit, assign, run, author, row, tick } = await fixture(t)
   submit()
