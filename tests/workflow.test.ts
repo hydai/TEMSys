@@ -732,6 +732,66 @@ test('two blind credits, scheduled publication, independent prior work, and sepa
   assert.ok(!saved.includes(credit.message) && !saved.includes(grant))
   assert.equal(db.all('SELECT * FROM spent').length, 2)
 })
+test('signed recipient changes keep previous addresses reserved for their own article', async (t) => {
+  const { db, author, ready, draft, run, row, action, users, envelope, tmp } = await fixture(t)
+  ready()
+  const second = randomID()
+  const writer = keypair()
+  const other = (who: string | Pair, op: string, data: Record<string, unknown> = {}) => {
+    const req = { ...action(op, data, db.getPaper(second)?.row.version ?? 0), id: second }
+    return typeof who === 'string' ? staffAction(db, users[who], req) : writerAction(db, envelope(who, req))
+  }
+  const invite = await redeem(db.invite(), publicIssuer(db), (request) => issue(db, request))
+  other(writer, 'submit', { draft: { ...draft, title: '另一份新稿' }, invite })
+  other('editor', 'assign', { reviewers: ['referee'] })
+  other('referee', 'vote')
+  other('editor', 'accept')
+  other(writer, 'consent', {
+    root: db.getPaper(second)!.row.revision.root,
+    policy,
+    permissions: [],
+    rights: '本人擁有權利',
+  })
+  other('editor', 'schedule', { when: 0 })
+  work(db)
+  const first = 'wallet:' + randomID()
+  const next = 'wallet:' + randomID()
+  const claim = (address: string) => other(writer, 'recipient', { address, previous: null })
+  run(author, 'recipient', { address: first, previous: null })
+  assert.throws(() => claim(first), /更新/)
+  run(author, 'recipient', { address: next, previous: first })
+  assert.throws(() => claim(first), /更新/)
+  assert.throws(() => claim(next), /更新/)
+  assert.equal(db.getPaper(second)!.row.fixtureRecipient, undefined)
+  assert.ok(!JSON.stringify(db.all('SELECT * FROM settings')).includes(first))
+  const pass = 'test only recovery secret'
+  const path = join(tmp, 'reserved')
+  await snapshot(db, path, pass)
+  const target = join(tmp, 'restored')
+  recover(target, path, path + '.checkpoint', pass)
+  const restored = new Store(target, db.clock)
+  try {
+    resume(restored)
+    const request = {
+      ...action('recipient', { address: first, previous: null }, restored.getPaper(second)!.row.version),
+      id: second,
+    }
+    const { nonce, expires } = restored.challenge('author')
+    const proof = signed(authorization(writer.key, nonce, expires, request), writer.privateKey)
+    assert.throws(() => writerAction(restored, { request, nonce, ...proof }), /更新/)
+  } finally {
+    restored.close()
+  }
+  // Simulate an existing installation whose active address predates the
+  // reservation ledger. Replacing it must still reserve the old digest.
+  db.run('DELETE FROM settings WHERE k=?', 'recipient/' + sha(next))
+  run(author, 'recipient', { address: first, previous: next })
+  assert.equal(row().fixtureRecipient, first)
+  assert.equal(db.get('recipient/' + sha(next)), row().article)
+  assert.throws(() => claim(next), /更新/)
+  claim('wallet:' + randomID())
+})
+
 test('author ending a correction cannot replace the published text or restore cancelled media', async (t) => {
   const { db, submit, assign, approve, schedule, row, run, draft, author, tick } = await fixture(t)
   submit()
@@ -1325,6 +1385,64 @@ test('internal events do not collide or change the author version', async (t) =>
   const notices = overview(db, db.session(users.editor)).notifications
   assert.equal(notices.filter((n) => n.message.includes('內部')).length, 2)
   assert.equal(notices.filter((n) => n.message.includes('審查結論')).length, 2)
+})
+
+test('effective decisions survive unrelated writes without reviving superseded schedules', async (t) => {
+  const { db, row, users, submit, assign, approve, consent, tick, run, author } = await fixture(t)
+  submit()
+  assign()
+  approve()
+  consent()
+  const when = db.clock() + hour
+  run('editor', 'schedule', { when })
+  run('editor', 'cancel')
+  approve()
+  consent()
+  run('editor', 'schedule', { when })
+  run(author, 'term', termFixture)
+  work(db)
+  const notices = (name: string) => overview(db, db.session(users[name])).notifications.map((n) => n.message)
+  assert.equal(notices('editor').filter((msg) => msg === '已排入出版').length, 1)
+  assert.equal(
+    db.all("SELECT * FROM outbox WHERE dest='editor' AND message='已排入出版' AND state='cancelled'").length,
+    1,
+  )
+  assert.ok(!notices('editor').some((msg) => msg.includes('審稿通過')))
+  tick(hour)
+  work(db)
+  assert.equal(row().status, 'Published')
+  run('editor', 'retract', { reason: '測試撤稿' })
+  run('keeper', 'lock', { locked: true })
+  work(db)
+  for (const name of ['editor', 'referee']) {
+    assert.equal(notices(name).filter((msg) => msg === '已撤稿 · 測試撤稿').length, 1)
+    assert.ok(notices(name).includes('暫停稿件權限'))
+  }
+})
+
+test('unanswered required feedback in Revised receives a reminder after 24 hours', async (t) => {
+  const { db, row, submit, assign, author, run, draft, tick } = await fixture(t)
+  submit()
+  assign()
+  const question = { body: '請補充', internal: false, required: true, anchor: null }
+  run('referee', 'comment', question)
+  run('editor', 'return')
+  run(author, 'reply', { thread: row().threads[0].id, body: '已補充' })
+  run(author, 'revise', { draft, seq: 1 })
+  run('referee', 'comment', { ...question, body: '請核對新版' })
+  assert.equal(row().status, 'Revised')
+  const reminders = () => row().inbox.filter((n) => n.message.includes('尚有必要')).length
+  tick(24 * hour - 1)
+  due(db)
+  assert.equal(reminders(), 0)
+  tick(1)
+  due(db)
+  due(db)
+  assert.equal(reminders(), 1)
+  run(author, 'reply', { thread: row().threads[1].id, body: '已核對' })
+  tick(24 * hour)
+  due(db)
+  assert.equal(reminders(), 1)
 })
 
 test('cancelled schedules do not deliver stale publication requests', async (t) => {

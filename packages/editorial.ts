@@ -233,6 +233,15 @@ export function notify(db: Store, r: Row, msg: string, internal = false, action 
   const prefix = ['accept', 'consent', 'schedule', 'publish', 'retract'].includes(action)
     ? 'decision/' + r.status + '/'
     : ''
+  // Supersede the previous decision at the transition, including a second
+  // consent or a new schedule in the same state. Other edits leave it active.
+  if (prefix)
+    db.run(
+      `UPDATE outbox SET state='cancelled' WHERE id=? AND state IN ('pending','running','failed')
+       AND (k LIKE 'decision/%' OR (k LIKE ? AND message='已排入出版'))`,
+      r.id,
+      r.id + '/%',
+    )
   for (const dest of [r.editor, ...r.reviewers]) {
     db.enqueue(prefix + [r.id, r.version, dest, event].join('/'), r.id, dest, msg)
   }
@@ -733,6 +742,15 @@ function execute(db: Store, a: Actor, b: Action): object {
         conflict,
         409,
       )
+      // Reserve both ends of the change in the same transaction. The old
+      // address may predate reservations, and must not become available.
+      for (const value of [previous, address]) {
+        if (!value) continue
+        const key = 'recipient/' + sha(value)
+        const owner = db.get(key)
+        ensure(!owner || owner === r.article, conflict, 409)
+        if (!owner) db.set(key, r.article)
+      }
       r.fixtureRecipient = address
       msg = '合成地址已確認，未送出交易'
       break

@@ -600,7 +600,7 @@ export function due(db: Store) {
         db.enqueue(followKey(r), r.id, r.editor, '請跟進審稿進度')
       }
       if (
-        ['InReview', 'ChangesRequested'].includes(r.status) &&
+        ['InReview', 'ChangesRequested', 'Revised'].includes(r.status) &&
         r.threads.some((t) => t.required && t.state === 'open' && now - t.messages.at(-1)!.at >= 24 * hour)
       ) {
         const k = 'author/' + r.id + '/' + Math.floor(now / (24 * hour))
@@ -677,11 +677,8 @@ function deliver(db: Store, job: Job) {
     !r ||
     !db.user(dest) ||
     (!r.reviewers.includes(dest) && r.editor !== dest) ||
-    (k.startsWith('decision/') &&
-      !k.startsWith(['decision', r.status, r.id, r.version, dest, ''].join('/'))) ||
-    (k.startsWith(r.id + '/') &&
-      job.message === '已排入出版' &&
-      (r.status !== 'Scheduled' || !k.startsWith(r.id + '/' + r.version + '/'))) ||
+    (k.startsWith('decision/') && !k.startsWith(['decision', r.status, r.id, ''].join('/'))) ||
+    (k.startsWith(r.id + '/') && job.message === '已排入出版' && r.status !== 'Scheduled') ||
     (k.startsWith('follow/') && (!needsFollowUp(r, db.clock()) || k !== followKey(r) || dest !== r.editor))
   )
     return 'cancelled'
