@@ -86,6 +86,7 @@ export type Thread = {
   internal: boolean
   required: boolean
   state: 'open' | 'answered' | 'resolved'
+  unansweredSince?: number
   needsAnchor: boolean
   messages: { who: string; body: string; at: number }[]
 }
@@ -131,6 +132,7 @@ export type Row = {
   reason: string
   retractedAt?: number
   correction: string
+  correctionThreads?: Record<string, Thread['state']>
   royaltyTitle?: string
   fixtureRecipient?: string
   adaptations: {

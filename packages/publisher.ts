@@ -604,7 +604,13 @@ export function due(db: Store) {
       }
       if (
         ['InReview', 'ChangesRequested', 'Revised'].includes(r.status) &&
-        r.threads.some((t) => t.required && t.state === 'open' && now - t.messages.at(-1)!.at >= 24 * hour)
+        r.threads.some(
+          (t) =>
+            t.required &&
+            !t.internal &&
+            t.state === 'open' &&
+            now - (t.unansweredSince ?? t.messages.at(-1)!.at) >= 24 * hour,
+        )
       ) {
         const k = 'author/' + r.id + '/' + Math.floor(now / (24 * hour))
         if (!db.get(k)) {
@@ -642,6 +648,7 @@ function deliver(db: Store, job: Job) {
       if (r.releases.length === 1 && eligibility(r.revision) === '可模擬評級')
         db.enqueue(k + '/royalty', id, 'system/royalty', '核對稿費標題')
       r.status = 'Published'
+      delete r.correctionThreads
       r.version++
       r.updated = db.clock()
       notify(db, r, '文章已出刊，正式領款暫緩', false, 'publish')

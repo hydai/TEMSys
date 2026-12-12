@@ -80,9 +80,11 @@ export function overview(db: Store, s: Staff) {
   }
 }
 function view(r: Row, a: Actor) {
-  if (!author(a)) return r
+  // The rollback snapshot also contains IDs of internal discussions.
+  const { correctionThreads, ...visible } = r
+  if (!author(a)) return visible
   return {
-    ...r,
+    ...visible,
     editor: '',
     reviewers: [],
     votes: [],
@@ -158,7 +160,14 @@ function cancelCorrection(r: Row) {
   r.revision = all[index]
   relocateThreads(r)
   r.discarded = [...(r.discarded ?? []), ...all.slice(index + 1)]
-  for (const t of r.threads) if (t.seq >= release.seq) t.state = 'resolved'
+  for (const t of r.threads) {
+    if (r.correctionThreads) t.state = r.correctionThreads[t.id] ?? 'resolved'
+    // Older in-flight corrections have no snapshot. All required threads
+    // were closed at publication. Preserve ambiguous optional discussions.
+    else if (t.required || t.seq > release.seq) t.state = 'resolved'
+    delete t.unansweredSince
+  }
+  delete r.correctionThreads
   r.correction = release.summary
   restorePublishedConsent(r)
   r.scheduled = 0
@@ -536,6 +545,7 @@ function execute(db: Store, a: Actor, b: Action): object {
         required: v.required,
         internal: v.internal,
         state: 'open',
+        unansweredSince: v.required ? now : undefined,
         needsAnchor: false,
         messages: [{ who: staff!.name, body: v.body, at: now }],
       })
@@ -551,6 +561,7 @@ function execute(db: Store, a: Actor, b: Action): object {
       const t = r.threads.find((t) => t.id === data.thread)
       ensure(t && (!t.internal || !author(a)), hidden, 404)
       internal = t.internal
+      const since = t.state === 'open' ? (t.unansweredSince ?? t.messages.at(-1)!.at) : now
       if (action === 'reply') {
         ensure(t.state !== 'resolved', '討論已結束', 409)
         const { body } = replySchema.parse(data)
@@ -564,7 +575,10 @@ function execute(db: Store, a: Actor, b: Action): object {
         t.state = action === 'resolve' ? 'resolved' : 'open'
         msg = action === 'resolve' ? '討論已結案' : '討論重新開啟'
       }
-      if (t.required && t.state === 'open') r.votes = []
+      if (t.required && t.state === 'open') {
+        t.unansweredSince = since
+        r.votes = []
+      } else delete t.unansweredSince
       break
     }
     case 'return':
@@ -697,6 +711,7 @@ function execute(db: Store, a: Actor, b: Action): object {
       state('Published')
       r.adaptations.forEach((job) => (job.state = 'cancelled'))
       r.correction = text(300).parse(data.summary)
+      r.correctionThreads = Object.fromEntries(r.threads.map((t) => [t.id, t.state]))
       r.threads.push({
         id: randomID(),
         seq: r.revision.seq,
@@ -704,6 +719,7 @@ function execute(db: Store, a: Actor, b: Action): object {
         internal: false,
         required: true,
         state: 'open',
+        unansweredSince: now,
         needsAnchor: false,
         messages: [{ who: r.editor, body: r.correction, at: now }],
       })
@@ -716,6 +732,7 @@ function execute(db: Store, a: Actor, b: Action): object {
       ensure(editor && r.releases.length && r.status !== 'Retracted')
       r.reason = text(300).parse(data.reason)
       r.status = 'Retracted'
+      delete r.correctionThreads
       r.retractedAt = now
       r.scheduled = 0
       r.adaptations.forEach((t) => (t.state = 'cancelled'))

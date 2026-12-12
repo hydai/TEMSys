@@ -446,6 +446,7 @@ test('authorized release recovers Git write, independent build, consent, correct
   work(db)
   assert.equal(db.one<{ state: string }>('SELECT state FROM outbox WHERE k=?', expired)?.state, 'cancelled')
   assert.equal(row().releases.length, 2)
+  assert.equal(row().correctionThreads, undefined)
   assert.match(readFileSync(join(dir, 'site', 'search.json'), 'utf8'), /更正標題/)
   assert.equal(readFileSync(join(dir, 'mirror', 'LATEST'), 'utf8'), row().releases[1].commit)
   assert.equal(row().royaltyTitle, title)
@@ -811,6 +812,60 @@ test('signed recipient changes keep previous addresses reserved for their own ar
   assert.equal(db.get('recipient/' + sha(next)), row().article)
   assert.throws(() => claim(next), /更新/)
   claim('wallet:' + randomID())
+})
+
+test('cancelling a correction restores prior discussions by thread across revisions and rounds', async (t) => {
+  const { db, submit, assign, approve, consent, schedule, row, run, draft, author } = await fixture(t)
+  submit()
+  assign()
+  const comment = { body: '第一版必要問題', required: true, internal: false, anchor: null }
+  run('referee', 'comment', comment)
+  const original = row().threads[0].id
+  run('editor', 'return')
+  run(author, 'reply', { thread: original, body: '已補充' })
+  run('referee', 'resolve', { thread: original })
+  run(author, 'revise', { seq: 1, draft })
+  assign()
+  run('referee', 'comment', { ...comment, required: false, internal: true, body: '私有討論' })
+  run('referee', 'comment', { ...comment, required: false, body: '第二版建議' })
+  const [, internal, suggestion] = row().threads
+  run(author, 'reply', { thread: suggestion.id, body: '作者的原始回答' })
+  approve()
+  consent()
+  schedule()
+  work(db)
+  const states = () => row().threads.map((thread) => thread.state)
+  const published = ['resolved', 'open', 'answered']
+  assert.deepEqual(states(), published)
+  run('editor', 'correct', { summary: '第一輪' })
+  assert.equal(row().correctionThreads?.[internal.id], 'open')
+  assert.equal(row().threads.at(-1)?.unansweredSince, db.clock())
+  assert.ok(!JSON.stringify(run(author, 'read')).includes(internal.id))
+  run(author, 'withdraw')
+  assert.equal(row().correctionThreads, undefined)
+  assert.deepEqual(states(), [...published, 'resolved'])
+  run('editor', 'correct', { summary: '第二輪' })
+  run(author, 'reply', { thread: row().threads.at(-1)!.id, body: '已更正' })
+  run(author, 'revise', { seq: 2, draft })
+  assign()
+  run('referee', 'reopen', { thread: original })
+  run('referee', 'resolve', { thread: internal.id })
+  run('referee', 'reply', { thread: suggestion.id, body: '保留更正時的留言' })
+  run('referee', 'comment', comment)
+  run('editor', 'reject', { reason: '不採用本次更正' })
+  assert.equal(row().revision.seq, 2)
+  assert.deepEqual(states(), [...published, 'resolved', 'resolved', 'resolved'])
+  assert.ok(row().threads.every((thread) => thread.unansweredSince === undefined))
+  assert.equal(row().threads[2].messages.at(-1)!.body, '保留更正時的留言')
+  assert.ok(!JSON.stringify(run(author, 'read')).includes(internal.id))
+  // A correction started before the upgrade has no saved thread states.
+  run('editor', 'correct', { summary: '升級前的更正' })
+  const legacy = row()
+  delete legacy.correctionThreads
+  db.save(legacy)
+  run(author, 'withdraw')
+  assert.deepEqual(states().slice(0, 3), published)
+  assert.equal(states().at(-1), 'resolved')
 })
 
 test('author ending a correction cannot replace the published text or restore cancelled media', async (t) => {
@@ -1463,6 +1518,33 @@ test('effective decisions survive unrelated writes without reviving superseded s
     assert.equal(notices(name).filter((msg) => msg === '已撤稿 · 測試撤稿').length, 1)
     assert.ok(notices(name).includes('暫停稿件權限'))
   }
+})
+
+test('reopened required feedback starts a fresh 24-hour unanswered period', async (t) => {
+  const { db, row, submit, assign, author, run, tick } = await fixture(t)
+  submit()
+  assign()
+  run('referee', 'comment', { body: '請補充', internal: false, required: true, anchor: null })
+  const thread = row().threads[0].id
+  run(author, 'reply', { thread, body: '已補充' })
+  run('referee', 'resolve', { thread })
+  tick(72 * hour)
+  run('referee', 'reopen', { thread })
+  const reminders = () => row().inbox.filter((n) => n.message.includes('尚有必要')).length
+  due(db)
+  assert.equal(reminders(), 0)
+  tick(12 * hour)
+  run('referee', 'reply', { thread, body: '補充問題背景' })
+  tick(12 * hour - 1)
+  due(db)
+  assert.equal(reminders(), 0)
+  tick(1)
+  due(db)
+  assert.equal(reminders(), 1)
+  run(author, 'reply', { thread, body: '再次補充' })
+  tick(48 * hour)
+  due(db)
+  assert.equal(reminders(), 1)
 })
 
 test('unanswered required feedback in Revised receives a reminder after 24 hours', async (t) => {
