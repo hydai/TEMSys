@@ -29,7 +29,7 @@ const taipei = new Intl.DateTimeFormat('sv-SE', {
 const date = (t: number) => taipei.format(t)
 const articleURL = (e: Edition) => 'read/' + e.item.article + '/'
 function page(title: string, p: string, content: string, lang = 'zh-TW') {
-  return (
+  const body =
     `<!doctype html><html lang="` +
     escape(lang) +
     `"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'">
@@ -59,10 +59,14 @@ function page(title: string, p: string, content: string, lang = 'zh-TW') {
     p +
     `batch.json">發表證明</a>　<a href="` +
     p +
-    `catalog.json">目錄</a>　<a download href="` +
-    p +
-    `offline.zip">離線閱讀包 ↓</a></footer></body></html>`
-  )
+    `catalog.json">目錄</a>`
+  return { body, p }
+}
+const offlinePages: Record<string, Buffer> = {}
+function writePage(file: string, { body, p }: ReturnType<typeof page>) {
+  const end = '</footer></body></html>'
+  write(file, body + '　<a download href="' + p + 'offline.zip">離線閱讀包 ↓</a>' + end)
+  offlinePages[file] = Buffer.from(body + end)
 }
 for (const name of ['catalog.json', 'catalog.sig', 'glossary.json', 'publisher.pub']) copy(name)
 function copy(name: string) {
@@ -140,9 +144,9 @@ for (const e of editions) {
       d.language,
     )
   }
-  write(link + 'v' + entry.number + '/index.html', version('../../../'))
+  writePage(link + 'v' + entry.number + '/index.html', version('../../../'))
   if (entry.root === item.entries.at(-1)?.root) {
-    write(link + 'index.html', version('../../'))
+    writePage(link + 'index.html', version('../../'))
     index.push({
       id: item.article,
       title: d.title,
@@ -166,10 +170,11 @@ for (const i of catalog.filter((x) => x.removed)) {
         escape(i.reason) +
         '</p></article>',
     )
-  write('read/' + i.article + '/index.html', html('../../'))
-  for (const v of i.entries) write('read/' + i.article + '/v' + v.number + '/index.html', html('../../../'))
+  writePage('read/' + i.article + '/index.html', html('../../'))
+  for (const v of i.entries)
+    writePage('read/' + i.article + '/v' + v.number + '/index.html', html('../../../'))
 }
-write(
+writePage(
   'index.html',
   page(
     '技術專欄',
@@ -235,10 +240,16 @@ write(
     live.map((e) => '<url><loc>' + origin + '/' + articleURL(e) + '</loc></url>').join('') +
     '</urlset>',
 )
-write(
-  'checksums.txt',
-  list(out)
-    .map((p) => sha(readFileSync(join(out, p))) + '  ' + p)
-    .join('\n') + '\n',
-)
-write('offline.zip', zipSync(Object.fromEntries(list(out).map((p) => [p, readFileSync(join(out, p))]))))
+// The extracted copy has its own footer and must verify against its own bytes.
+const files = Object.fromEntries(list(out).map((p) => [p, readFileSync(join(out, p))]))
+function checksums() {
+  return Buffer.from(
+    Object.entries(files)
+      .map(([p, data]) => sha(data) + '  ' + p + '\n')
+      .join(''),
+  )
+}
+write('checksums.txt', checksums())
+Object.assign(files, offlinePages)
+files['checksums.txt'] = checksums()
+write('offline.zip', zipSync(files))

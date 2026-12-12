@@ -2,7 +2,9 @@ import { chromium, type Page } from 'playwright'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { unzipSync } from 'fflate'
 import { Store } from '../packages/store.ts'
 import { buildSite } from '../packages/publisher.ts'
 import { once } from 'node:events'
@@ -158,7 +160,7 @@ try {
   const submitRetry = loseReply(author, 'submit')
   await click(author, '送出投稿')
   await visible(author, retryText)
-  assert.deepEqual(errors, [])
+  assert.deepEqual([...errors], [])
   assert.ok(await author.getByLabel('文章標題').isEnabled())
   await click(author, '送出投稿')
   await visible(author, '待分派')
@@ -409,6 +411,30 @@ try {
   )
   assert.ok(!(await reader.locator('.katex-html').innerText()).includes('parallel'))
   await reader.screenshot({ path: screens + '/reader.png', fullPage: true })
+  const bundle = unzipSync(readFileSync(join(tmp, 'site', 'offline.zip')))
+  const extracted = join(tmp, 'offline')
+  for (const [name, bytes] of Object.entries(bundle)) {
+    const path = resolve(extracted, name)
+    assert.ok(path.startsWith(extracted + '/'))
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, bytes)
+  }
+  const offline = await browser.newPage()
+  pages.push(offline)
+  offline.setDefaultTimeout(6500)
+  await offline.context().setOffline(true)
+  offline.on('request', (req) => {
+    if (!req.url().startsWith('file:')) errors.push('Network request in offline copy')
+  })
+  await offline.goto(pathToFileURL(join(extracted, 'index.html')).href)
+  assert.equal(await offline.locator('a[href$="offline.zip"]').count(), 0)
+  await offline.getByLabel('搜尋專欄').fill('不存在的術語')
+  await offline.locator('.entry').waitFor({ state: 'hidden' })
+  await offline.getByLabel('搜尋專欄').fill('雜湊')
+  await offline.locator('.entry').waitFor()
+  await click(offline, '找出相關段落')
+  await offline.locator('.citation').first().waitFor()
+
   const catalog = await newPage(2)
   const live = await fetch(root(2) + '/search.json').then((r) => r.json())
   const first = live.index[0]
@@ -416,20 +442,29 @@ try {
   const next = { ...first, id: 'a'.repeat(32), root: 'b'.repeat(64), title: '新文章', byline: '新作者' }
   const corrected = { ...first, root: 'c'.repeat(64), title: '更正後', number: 2 }
   await catalog.route('**/search.json', (route) => route.fulfill({ json: live }))
-  const refreshList = async (expected: string) => {
-    await catalog.getByLabel('搜尋專欄').fill('雜湊')
-    await click(catalog, '找出相關段落')
+  const filter = catalog.getByLabel('搜尋專欄')
+  const refreshList = async (text: string, expected: string) => {
+    await filter.fill(text)
     await visible(catalog, expected)
-    await click(catalog, '清除問答')
+    assert.equal(await catalog.locator('.citation').count(), 0)
   }
   live.index = [next, corrected]
-  await refreshList('2 篇')
+  await refreshList('更正後', '2 篇')
+  assert.deepEqual(await catalog.locator('.entry:visible h2').allTextContents(), ['更正後'])
   assert.deepEqual(await catalog.locator('.entry h2').allTextContents(), ['新文章', '更正後'])
   live.index = [next]
-  await refreshList('1 篇')
+  await catalog.route(
+    '**/search.json',
+    (route) => route.fulfill({ status: 200, contentType: 'application/json', body: '{' }),
+    { times: 1 },
+  )
+  await filter.fill('新文')
+  await visible(catalog, '無法核對目前公開版本，請稍後再試。')
+  assert.ok(await catalog.locator('#entries').isHidden())
+  await refreshList('新文章', '1 篇')
   assert.deepEqual(await catalog.locator('.entry h2').allTextContents(), ['新文章'])
   live.index = []
-  await refreshList('0 篇')
+  await refreshList('', '0 篇')
   assert.equal(await catalog.locator('.entry').count(), 0)
   await visible(catalog, '還沒有已出刊的文章。')
   // The parked draft still has its own key and credit. Open it in two
@@ -491,7 +526,7 @@ try {
   await mobile.screenshot({ path: screens + '/mobile.png', fullPage: true })
   for (const page of [mobile, reader, author, editor])
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1))
-  assert.deepEqual(errors, [])
+  assert.deepEqual([...errors], [])
   assert.ok(logs.every((x) => ![invite, password, 'Merkle', 'referee'].some((v) => x.includes(v))))
   console.log(
     'Local browser OK: stale snapshot, write retries, recovery, concurrent drafts, prior publication, passkey, revision, approval, consent, publication, simulated payment, animation, search, desktop + mobile. No external page requests.',

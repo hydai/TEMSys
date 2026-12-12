@@ -16,6 +16,7 @@ import { join, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
 import { PNG } from 'pngjs'
+import { unzipSync } from 'fflate'
 import { redeem } from '../packages/quota.ts'
 import { publicIssuer, issue } from '../packages/issuer.ts'
 import { Store, hour } from '../packages/store.ts'
@@ -254,6 +255,23 @@ test('technical review, internal discussions, delayed reminders and stale writer
   assert.equal(locate('abc A statement.', anchor)?.start, 6)
   assert.equal(locate('abc', anchor), null)
 })
+function checkOfflineArchive(out: string) {
+  const offline = unzipSync(readFileSync(join(out, 'offline.zip')))
+  assert.ok(offline['source.zip'] && !offline['offline.zip'])
+  const checksums = Buffer.from(offline['checksums.txt']).toString('utf8')
+  const names = Object.keys(offline)
+    .filter((f) => f !== 'checksums.txt')
+    .sort()
+  assert.equal(checksums, names.map((f) => sha(Buffer.from(offline[f])) + '  ' + f + '\n').join(''))
+  assert.ok(names.includes('index.html'))
+  for (const file of names.filter((f) => f.endsWith('index.html'))) {
+    const html = Buffer.from(offline[file]).toString('utf8')
+    assert.doesNotMatch(html, /download href="[^"]*offline\.zip"/)
+    assert.match(html, /download href="[^"]*source\.zip"/)
+    assert.match(readFileSync(join(out, file), 'utf8'), /download href="[^"]*offline\.zip"/)
+  }
+}
+
 test('authorized release recovers Git write, independent build, consent, correction, retraction and old jobs', async (t) => {
   const { db, dir, tmp, row, run, author, draft, submit, assign, approve, schedule, consent, tick } =
     await fixture(t)
@@ -318,7 +336,7 @@ test('authorized release recovers Git write, independent build, consent, correct
   assert.match(html, /katex/)
   assert.match(html, /shiki/)
   assert.match(html, /image-1.png/)
-  assert.ok(existsSync(join(out, 'offline.zip')))
+  checkOfflineArchive(out)
   const privates = [row().id, author.key, draft.explanation, 'NEVER_EXPORT']
   for (const file of list(out).filter((f) => /\.(json|html|md|txt)$/.test(f))) {
     const s = readFileSync(join(out, file), 'utf8')
@@ -362,6 +380,7 @@ test('authorized release recovers Git write, independent build, consent, correct
   db.enqueue('stale', row().id, 'site', 'old')
   work(db)
   assert.match(readFileSync(join(dir, 'site', page), 'utf8'), /已撤稿.*2026-12-13/)
+  checkOfflineArchive(join(dir, 'site'))
   assert.equal(inspect(here(db), trusted).editions.length, 0)
   assert.equal(readFileSync(join(dir, 'site', 'search.json'), 'utf8').includes('更正標題'), false)
 })

@@ -49,18 +49,17 @@ function updateCatalog(fresh) {
   document.querySelector('.list-title span').textContent = links.length + ' 篇'
   return true
 }
-async function search(ask) {
-  const version = ++generation
+async function search(ask, version) {
   const q = input.value.toLowerCase().trim()
+  const snapshot = await current()
+  if (version !== generation) return
+  if (entries.hidden) reset()
+  updateCatalog(snapshot)
+  entries.hidden = false
   if (!q) {
     reset()
     for (const row of rows) row.hidden = false
     return
-  }
-  if (ask) {
-    const fresh = await current()
-    if (version !== generation) return
-    updateCatalog(fresh)
   }
   const { index, glossary } = data
   const words = new Set(
@@ -137,18 +136,27 @@ async function search(ask) {
     answers.append(a)
   }
 }
-function ask() {
-  search(true).catch(() => {
-    reset()
-    answers.textContent = '無法核對目前公開版本，請稍後再試。'
-  })
+let timer
+function requestSearch(ask, delay = 0) {
+  // Invalidate in-flight reads immediately, including while typing is debounced.
+  const version = ++generation
+  clearTimeout(timer)
+  const run = () =>
+    search(ask, version).catch(() => {
+      if (version !== generation) return
+      reset()
+      entries.hidden = true
+      answers.textContent = '無法核對目前公開版本，請稍後再試。'
+    })
+  if (delay) timer = setTimeout(run, delay)
+  else run()
 }
-input.oninput = () => search(false)
+input.oninput = () => requestSearch(false, 200)
 input.onkeydown = (e) => {
-  if (e.key === 'Enter' && !e.isComposing) ask()
+  if (e.key === 'Enter' && !e.isComposing) requestSearch(true)
 }
-document.querySelector('#ask').onclick = ask
+document.querySelector('#ask').onclick = () => requestSearch(true)
 clear.onclick = () => {
   input.value = ''
-  search(false)
+  requestSearch(false)
 }
