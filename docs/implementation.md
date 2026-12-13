@@ -28,6 +28,7 @@
 | [proofs.ts](../packages/proofs.ts)、[archive.ts](../packages/archive.ts)、[publisher.ts](../packages/publisher.ts) | 版本摘要與簽章、內容核對、Git 發行與鏡像、提醒及重試 |
 | [reader.ts](../apps/reader.ts)、[search.js](../apps/search.js)、[selector.ts](../packages/selector.ts)、[media.ts](../packages/media.ts) | 離線重建、全文與問答引用、選用本機模型及改作草案 |
 | [royalty.ts](../packages/royalty.ts)、[membership.ts](../tools/membership.ts) | 合成 v2 事件回放與隔離的 Semaphore 資格及評級實驗 |
+| [qualification.ts](../tools/qualification.ts)、[qualification-sample.ts](../tools/qualification-sample.ts) | 本機合成群組、單次挑戰、驗證器與三篇合成出版樣稿。沒有授予網站角色或新增後台資料表 |
 | [build.ts](../tools/build.ts)、[manage.ts](../tools/manage.ts)、[recovery.ts](../packages/recovery.ts) | esbuild、初始設定、CLI、備份及復原 |
 
 ## 私有資料契約
@@ -269,9 +270,16 @@ A 是未發表、含圖片、兩處重複選文、程式碼和數學式的新稿
 
 ## I16 匿名資格
 
-依 [S16](extensions.md#s16-匿名資格) 以虛構成員分別建立作者與編輯資格實驗。檢查加入、撤銷、證明用途、成員集合大小和屬性規則。
+依 [S16](extensions.md#s16-匿名資格) 將發行名單、提出挑戰和出示證明分成三個介面。程式放在 `tools/`，只有本機實驗與測試引用，不改動作者端、編輯室、讀者頁或真實付款流程。
 
-**T16**　錯誤群組、過期根和重放被拒。以 99、100、101 次 zk 測試計數規則。驗證唯一符合者的再識別風險，避免對小群體直接宣稱匿名。
+- `LocalGroups.install` 接收可信的合成名單。在記憶體保留承諾使用過的角色，即使換版也不能跨角色重用。`lookup` 只回傳不可修改的角色名單摘要，欄位為版本、期限、群組根及啟用狀態。名單版本只增不減。
+- `QualificationLab.issue` 呼叫 [R15 驗證器](../packages/archive.ts) 核對指定版次與指定參照快照，留存挑戰副本。`signals` 從挑戰重算訊息與範圍。接受端只使用自己核發的挑戰，逐一核對深度、根、訊息、範圍及 Semaphore 證明。十進位字串拒絕多餘前導零，去重值限定在電路純量域內。
+- `QualificationLab.accept` 在非同步驗證結束後重新核對挑戰有效性、名單、時間、參照目錄與文章。最後檢查及登記 `SHA-256(canonical([scope, nullifier]))` 之間沒有非同步操作，兩個輸入使用十進位字串。角色、版本或資格狀態改變會拒絕舊回應。另一次挑戰會清理失效項目。去重只涵蓋同一驗證器的執行期間。
+- `zk-100` 走獨立的 Ed25519 簽章驗證。`samplePublications` 產生三篇由不同發表金鑰簽署的文章，標題另含 `zk`，正文另含大寫 `ZK`，最後一次小寫 `zk` 在程式碼區塊內。每次核對都從已驗證正文取得計數，簽署端持有私鑰，驗證器只取得該版承諾的公鑰。
+
+**T16**　[六項測試](../tests/qualification.test.ts)涵蓋角色、有效人數、版本回退、挑戰修改、期限、99／100／101 次、未加簽、錯誤金鑰、錯誤快照、更正、撤稿與原文遭改寫。[完整實驗](../tools/membership.ts)另以實際證明測試不同群組、證明內容竄改、雙重核銷、驗證中撤銷、補員、驗證中撤稿與獨立評級。執行方式見[本機手冊](local.md#可選的-semaphore-實驗)。
+
+在 macOS 的 Node.js 24.13.1 及斷網 Linux 容器的 Node.js 26.14.0，六項測試與 `npm run membership` 均通過。另在本機副本分別改動 WASM 及 zkey，兩次都在建立合成稿件前停止。這項演練只驗證對指定名單的成員資格及個別發表金鑰的控制權。名單中的作者是否確實有出刊紀錄、真人匿名性、跨程序併發及備份復原後的重放保護仍待驗證。
 
 ## I17 搜尋與衍生內容
 
@@ -294,5 +302,5 @@ A 是未發表、含圖片、兩處重複選文、程式碼和數學式的新稿
 | T10 至 T12 | macOS 和 Linux 重算 [S10 向量](publication.md#可重算的最小例子)、中斷補登、未授權檔案、Git Bundle 獨立建站、版本更正、撤稿及重試 | 跨管理域同步、清理外部快取與歷史副本 |
 | T13 | [合成事件回放](royalty.md)、[兩條登記路徑的關聯實驗](royalty.md#登記與改址實驗)、評級、改址、撤銷、重組、領取狀態 | 真實 ZK Email、代理合約、代幣與款項 |
 | T14 | [本機演練](local.md)與兩服務 Compose。新目錄及斷網容器復原，分端核對簽發、花費、接續審稿與出版鏡像，[雙稿交接及重建](#雙稿交接驗證) | 異地故障、正式網域、維運目標及定時備份策略 |
-| T15 至 T17 | 作者與出版者 Ed25519、單版離線驗證、參照目錄核對、批次 Merkle、次數測試、四人 Semaphore 實驗、問答引用與本機動畫匯出 | 鏈上存證、隱藏文章的屬性證明、外部身分發行、真實模型品質與媒體散布 |
+| T15 至 T17 | 作者與出版者 Ed25519、單版離線驗證、參照目錄核對、批次 Merkle、發表金鑰挑戰、四人 Semaphore 群組及重送實驗、問答引用與本機動畫匯出 | 鏈上存證、隱藏文章的屬性證明、外部身分發行、真實模型品質與媒體散布 |
 | T18 | 保留[歷史內容規格](extensions.md#s18-舊文遷移) | D01 另案，未讀取、匯入或重發舊稿 |
