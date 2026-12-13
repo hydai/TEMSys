@@ -288,7 +288,9 @@ async function stallDeviceModel(page: Page) {
         create: async () => ({
           prompt: (input: string) =>
             new Promise<string>((finish) => {
-              document.body.dataset.question = JSON.parse(input.slice(input.indexOf('\n') + 1)).question
+              const { question, candidates } = JSON.parse(input.slice(input.indexOf('\n') + 1))
+              document.body.dataset.question = question
+              document.body.dataset.candidates = JSON.stringify(candidates)
               document.addEventListener('finish-model', () => finish('[0]'), { once: true })
               document.body.dataset.model = 'waiting'
             }),
@@ -385,6 +387,80 @@ async function clearBeforeIndexRefresh(page: Page) {
   } finally {
     release()
   }
+}
+async function compareTopics(page: Page) {
+  const entries = page.locator('.entry')
+  const query = page.getByLabel('搜尋專欄')
+  const sample = (ch: string, title: string, tags: string[], texts: string[]) => ({
+    id: ch.repeat(32),
+    number: 2,
+    root: ch.repeat(64),
+    date: '2026-12-13',
+    byline: '匿名',
+    title,
+    tags,
+    paragraphs: texts.map((text, i) => ({ text, anchor: 'passage-' + (i + 1) })),
+  })
+  const glossary = [{ from: 'Data Availability', to: '資料可用性', aliases: ['DA'] }]
+  const term = sample(
+    'a',
+    '認識資料可用性',
+    [],
+    Array(15).fill('資料可用性關心的是，其他節點能否取得驗證所需的資料。'),
+  )
+  const broad = sample(
+    'b',
+    '從資料取樣開始',
+    ['EIP-4844'],
+    [
+      '前言',
+      '如果只有區塊的承諾，節點要如何確認資料確實可取得？我們從 Data Availability 談起，再看 EIP-4844。',
+      '讀者測試 <img src=invalid>',
+    ],
+  )
+  const titleOnly = sample('c', '交易費用', ['EIP-4844'], ['無關的段落'])
+  const live = { index: [term, titleOnly, broad], glossary }
+  const requests: string[] = []
+  page.on('request', (req) => requests.push(req.url()))
+  await page.route('**/search.json', (route) => route.fulfill({ json: live }))
+  await query.fill('DA EIP-4844')
+  await visible(page, '題材比對')
+  assert.equal(await entries.count(), 3)
+  assert.equal(await entries.first().locator('h2').innerText(), broad.title)
+  assert.equal(await entries.first().locator('mark').innerText(), 'Data Availability')
+  assert.match((await entries.first().getAttribute('href'))!, /\/v2\/index.html#passage-2$/)
+  assert.match(await entries.filter({ hasText: titleOnly.title }).innerText(), /僅標題或標籤符合/)
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1))
+  await page.screenshot({ path: screens + '/topics.png', fullPage: true })
+  await click(page, '找出相關段落')
+  const quotes = page.locator('.citation')
+  await quotes.first().waitFor()
+  assert.match(await quotes.nth(0).innerText(), /Data Availability.*從資料取樣開始/)
+  assert.match(await quotes.nth(1).innerText(), /認識資料可用性/)
+  assert.equal(await quotes.filter({ hasText: titleOnly.title }).count(), 0)
+  await query.fill('讀者測試')
+  await entries.locator('.topic-passage').filter({ hasText: '<img src=invalid>' }).waitFor()
+  assert.equal(await entries.locator('img').count(), 0)
+  // The glossary can change without a single article root changing.
+  await stallDeviceModel(page)
+  await page.locator('#local-ai').check()
+  await query.fill('DA')
+  await click(page, '找出相關段落')
+  await page.locator('body[data-model="waiting"]').waitFor()
+  const options: string[] = JSON.parse((await page.locator('body').getAttribute('data-candidates'))!)
+  assert.equal(options.length, 12)
+  assert.ok(options[1].includes('Data Availability'))
+  assert.ok(options.every((s) => !s.includes('無關的段落')))
+  live.glossary = []
+  await page.evaluate(() => document.dispatchEvent(new Event('finish-model')))
+  await visible(page, '文章或詞典已更新，請重新搜尋。')
+  assert.equal(await quotes.count(), 0)
+  assert.equal(await entries.count(), 0)
+  await query.fill('NoMatchTechnicalTopic')
+  await click(page, '找出相關段落')
+  await visible(page, '公開文章沒有足夠的相關資料。')
+  assert.equal(await page.locator('body').getAttribute('data-model'), 'finished')
+  assert.ok(requests.length && requests.every((url) => url === root(2) + '/search.json'))
 }
 async function signIn(page: Page, name: string) {
   await page.getByLabel('帳號').fill(name)
@@ -968,7 +1044,8 @@ try {
   assert.match(await reader.locator('details code').first().innerText(), /verify\.mjs .* [a-f0-9]{32} 1$/)
   assert.equal(await reader.getByText('驗證工具').getAttribute('href'), '../../../reader/verify.mjs')
   await reader.goBack()
-  await reader.getByLabel('搜尋專欄').fill('雜湊')
+  await reader.getByLabel('搜尋專欄').clear()
+  await visible(reader, '所有文章')
   await reader.locator('.entry').first().click()
   await reader.locator('.shiki').first().waitFor()
   assert.equal(
@@ -983,6 +1060,7 @@ try {
   assert.equal(await reader.getByText('驗證工具').getAttribute('href'), '../../reader/verify.mjs')
   await reader.screenshot({ path: screens + '/reader.png', fullPage: true })
   const bundle = unzipSync(readFileSync(join(tmp, 'site', 'offline.zip')))
+  assert.deepEqual(Buffer.from(bundle['reader/search.css']), readFileSync('dist/reader/search.css'))
   assert.deepEqual(Buffer.from(bundle['reader/verify.mjs']), readFileSync('dist/reader/verify.mjs'))
   const extracted = join(tmp, 'offline')
   for (const [name, bytes] of Object.entries(bundle)) {
@@ -1002,12 +1080,17 @@ try {
   assert.equal(await offline.locator('a[href$="offline.zip"]').count(), 0)
   await offline.getByLabel('搜尋專欄').fill('不存在的術語')
   await offline.locator('.entry').waitFor({ state: 'hidden' })
+  await visible(offline, '找不到符合的文章。請改用其他關鍵詞。')
   await offline.getByLabel('搜尋專欄').fill('雜湊')
   await offline.locator('.entry').waitFor()
+  assert.equal(await offline.locator('.topic-passage mark').innerText(), '雜湊')
   await click(offline, '找出相關段落')
   await offline.locator('.citation').first().waitFor()
+  await offline.locator('.entry').click()
+  assert.match(offline.url(), /v1\/index.html#passage-/)
+  assert.match(await offline.locator(':target').innerText(), /雜湊/)
   writeFileSync(join(extracted, 'search-data.js'), '')
-  await offline.reload()
+  await offline.goto(pathToFileURL(join(extracted, 'index.html')).href)
   await visible(offline, '無法核對目前公開版本，請稍後再試。')
   assert.ok(await offline.locator('#entries').isHidden())
 
@@ -1029,6 +1112,9 @@ try {
   live.index = [next, corrected]
   await refreshList('更正後', '2 篇')
   assert.deepEqual(await catalog.locator('.entry:visible h2').allTextContents(), ['更正後'])
+  assert.match((await catalog.locator('.entry').getAttribute('href'))!, /\/v2\/index.html$/)
+  await filter.clear()
+  await visible(catalog, '所有文章')
   assert.deepEqual(await catalog.locator('.entry h2').allTextContents(), ['新文章', '更正後'])
   live.index = [next]
   await catalog.route(
@@ -1077,6 +1163,7 @@ try {
   )
   await catalog.reload()
   await visible(catalog, '新文章')
+  await compareTopics(await newPage(2, 390))
 
   // The parked draft still has its own key and credit. Open it in two
   // author tabs, then make prior publication mandatory while one tab is stale.
