@@ -1087,6 +1087,92 @@ test('cancelling a correction restores prior discussions by thread across revisi
   assert.equal(states().at(-1), 'resolved')
 })
 
+test('storyboard selections bind to the authorized editor, job version, edition and final grant', async (t) => {
+  const { db, submit, assign, approve, consent, schedule, row, run, draft, author } = await fixture(t)
+  submit({ ...draft, markdown: '一。二。三。四。五。六。\n\n後段。另段。' })
+  assign()
+  approve()
+  consent()
+  schedule()
+  work(db)
+  const version = row().version
+  const kind = '動畫'
+  assert.throws(() => run('editor', 'adapt', { kind: '音訊' }))
+  assert.ok(!('mediaSources' in run('editor', 'read')))
+  run('editor', 'adapt', { kind })
+  for (const who of [author, 'referee']) assert.ok(!('mediaSources' in run(who, 'read')))
+  const desk = run('editor', 'read') as { mediaSources: { id: string; text: string }[] }
+  assert.deepEqual(desk.mediaSources.at(-1), { id: 'passage-2/2', text: '另段。' })
+  const current = () => row().adaptations[0]
+  const job = { kind, job: current().id, jobVersion: 1 }
+  const select = { ...job, clips: ['passage-2/2', 'passage-1/3', 'passage-2/1'] }
+  for (const who of [author, 'other', 'referee']) assert.throws(() => run(who, 'selectMedia', select))
+  for (const bad of [
+    { clips: [] },
+    { clips: ['passage-9/1'] },
+    { clips: ['passage-1/1', 'passage-1/1'] },
+    { clips: desk.mediaSources.map((c) => c.id) },
+    { indices: [0] },
+    { job: 'wrong' },
+    { kind: '音訊' },
+  ])
+    assert.throws(() => run('editor', 'selectMedia', { ...select, ...bad }))
+  run('editor', 'selectMedia', { ...select, content: 'PRIVATE_OVERRIDE' })
+  assert.equal(current().content, '測試稿\n另段。\n三。\n後段。')
+  assert.throws(() => run('editor', 'selectMedia', select), /草案/)
+  assert.throws(() => run('editor', 'approveMedia', { ...job, rights: true }), /草案/)
+  run('editor', 'selectMedia', { ...job, jobVersion: 2, indices: [2, 0] })
+  assert.deepEqual(current().clips, ['passage-2/1', 'passage-2/2'])
+  const latest = { ...job, jobVersion: 3, rights: true }
+  run('keeper', 'lock', { locked: true })
+  assert.ok(!('mediaSources' in run('editor', 'read')))
+  for (const action of ['adapt', 'approveMedia', 'selectMedia'])
+    assert.throws(() => run('editor', action, { ...latest, indices: [0] }), /停權/)
+  run('keeper', 'lock', { locked: false })
+  assert.equal(row().version, version + 2)
+  const saved = row()
+  const changed = row()
+  changed.adaptations[0].content += '\nPRIVATE_OVERRIDE'
+  db.save(changed)
+  assert.throws(() => run('editor', 'approveMedia', latest), /不符/)
+  db.save(saved)
+  run('editor', 'approveMedia', latest)
+  assert.ok(!('mediaSources' in run('editor', 'read')))
+  assert.throws(() => run('editor', 'selectMedia', { ...select, jobVersion: 3 }))
+  const output = run('editor', 'exportMedia', latest) as { content: string }
+  assert.match(output.content, /index.html#passage-2 · 片段 2/)
+  assert.doesNotMatch(output.content, /PRIVATE_|三。/)
+  const edited = row()
+  edited.adaptations[0].clips!.reverse()
+  db.save(edited)
+  assert.throws(() => run('editor', 'exportMedia', latest), /不符/)
+  run(author, 'revokeMedia', { kind })
+  assert.throws(() => run('editor', 'exportMedia', latest), /未獲/)
+})
+
+test('legacy media drafts retain exact captions without inventing source anchors', async (t) => {
+  const { db, ready, row, run } = await fixture(t)
+  ready()
+  work(db)
+  const legacy = row()
+  const job = { kind: '動畫', job: randomID(), jobVersion: 1 }
+  legacy.adaptations.push({
+    kind: '動畫',
+    id: job.job,
+    root: legacy.revision.root,
+    state: 'pending',
+    content: '測試稿\nTest\nA statement.',
+  })
+  db.save(legacy)
+  assert.throws(() => run('editor', 'selectMedia', { ...job, clips: ['passage-1/1'] }))
+  run('editor', 'selectMedia', { ...job, indices: [1] })
+  run('editor', 'approveMedia', { ...job, jobVersion: 2, rights: true })
+  const output = run('editor', 'exportMedia', { ...job, rights: true }) as { content: string }
+  assert.match(output.content, /A statement\./)
+  assert.match(output.content, /刊出版資訊/)
+  assert.doesNotMatch(output.content, /#passage-|摘錄出處/)
+})
+
 test('author ending a correction cannot replace the published text or restore cancelled media', async (t) => {
   const { db, submit, assign, approve, schedule, row, run, draft, author, tick } = await fixture(t)
   submit()

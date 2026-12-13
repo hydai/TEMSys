@@ -291,7 +291,11 @@ async function stallDeviceModel(page: Page) {
               const { question, candidates } = JSON.parse(input.slice(input.indexOf('\n') + 1))
               document.body.dataset.question = question
               document.body.dataset.candidates = JSON.stringify(candidates)
-              document.addEventListener('finish-model', () => finish('[0]'), { once: true })
+              document.addEventListener(
+                'finish-model',
+                (e) => finish((e as CustomEvent<string>).detail ?? '[0]'),
+                { once: true },
+              )
               document.body.dataset.model = 'waiting'
             }),
           destroy: () => {
@@ -304,7 +308,7 @@ async function stallDeviceModel(page: Page) {
 }
 async function cancelMediaSelection(page: Page) {
   await stallDeviceModel(page)
-  const draft = page.locator('details').filter({ hasText: '官方內容工作' }).locator('pre')
+  const draft = page.getByRole('list', { name: '出場順序' })
   await draft.waitFor()
   const before = await draft.innerText()
   let writes = 0
@@ -328,6 +332,104 @@ async function cancelMediaSelection(page: Page) {
   assert.equal(writes, 0)
   page.off('request', observe)
 }
+async function arrangeScenes(page: Page) {
+  const list = page.getByRole('list', { name: '出場順序' })
+  const captions = list.locator('li p')
+  assert.equal(await captions.count(), 6)
+  const later = '實際的 Merkle Tree 還需要區分葉節點與內部節點。'
+  assert.ok(!(await list.innerText()).includes(later))
+  await page.getByText('從全文加入片段', { exact: true }).click()
+  await page.getByLabel('搜尋原文片段').fill('還需要區分')
+  assert.ok(await button(page, '加入草案').isDisabled())
+  await click(page, '移除第 6 段')
+  await visible(page, '動畫 · 待核准 · 草案 2')
+  const retry = loseReply(page, 'selectMedia')
+  await click(page, '加入草案')
+  await visible(page, retryText)
+  await click(page, '加入草案')
+  await visible(page, '動畫 · 待核准 · 草案 3')
+  assert.deepEqual(retry.commands[0], retry.commands[1])
+  assert.ok(!JSON.stringify(retry.commands).includes('還需要區分'))
+  assert.equal(await captions.last().textContent(), later)
+  await click(page, '上移第 6 段')
+  await visible(page, '動畫 · 待核准 · 草案 4')
+  assert.equal(await captions.nth(4).textContent(), later)
+  const link = list.locator('a').nth(4)
+  const url = new URL((await link.getAttribute('href'))!)
+  assert.equal(url.origin, 'http://localhost:' + (p + 2))
+  assert.match(url.href, /\/v1\/index.html#passage-\d+$/)
+  const opened = page.waitForEvent('popup')
+  await link.click()
+  const reader = await opened
+  reader.setDefaultTimeout(5000)
+  assert.equal(reader.url(), url.href)
+  assert.ok((await reader.locator(':target').innerText()).includes(later))
+  await reader.close()
+  await page.getByText('從全文加入片段', { exact: true }).click()
+  // A device may narrow the reordered list. Matching indices must still
+  // carry their own anchors through approval and export.
+  await page.evaluate(() => {
+    delete document.body.dataset.model
+  })
+  await click(page, '使用裝置端 AI 選段')
+  await page.locator('body[data-model="waiting"]').waitFor()
+  const choices = JSON.parse((await page.locator('body').getAttribute('data-candidates'))!)
+  assert.equal(choices[4], later)
+  await page.evaluate(() => document.dispatchEvent(new CustomEvent('finish-model', { detail: '[4,0]' })))
+  await visible(page, '動畫 · 待核准 · 草案 5')
+  assert.deepEqual(await captions.allTextContents(), [later, choices[0]])
+  return { path: url.pathname + url.hash, later }
+}
+
+async function checkPlayer(file: string, later: string) {
+  const page = await browser.newPage({
+    viewport: { width: 390, height: 844 },
+    reducedMotion: 'no-preference',
+  })
+  page.setDefaultTimeout(4000)
+  const url = pathToFileURL(file).href
+  page.on('pageerror', (e) => errors.push(e.message))
+  page.on('request', (req) => {
+    if (req.url() !== url) errors.push('Unexpected player request')
+  })
+  await page.context().setOffline(true)
+  await page.clock.install()
+  await page.goto(url)
+  const caption = page.locator('li:visible p')
+  await click(page, '暫停')
+  await page.clock.fastForward(6100)
+  assert.equal(await caption.textContent(), '驗證一棵 Merkle Tree')
+  await click(page, '下一張')
+  assert.equal(await caption.textContent(), later)
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
+  await page.screenshot({ path: screens + '/presentation.png', animations: 'disabled', fullPage: true })
+  await click(page, '下一張')
+  assert.ok(await button(page, '下一張').isDisabled())
+  await click(page, '重播')
+  assert.equal(await caption.textContent(), '驗證一棵 Merkle Tree')
+  await page.clock.fastForward(6100)
+  assert.equal(await caption.textContent(), later)
+  await click(page, '上一張')
+  assert.equal(await caption.textContent(), '驗證一棵 Merkle Tree')
+  await page.getByText('刊出版與摘錄出處').click()
+  assert.match(await page.locator('footer').innerText(), /v1\/index.html#passage-/)
+  await click(page, '逐字稿')
+  assert.equal(await caption.count(), 3)
+  await click(page, '返回字卡')
+  assert.ok(await button(page, '播放').isVisible())
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.locator('nav').waitFor({ state: 'hidden' })
+  assert.equal(await caption.count(), 3)
+  await page.close()
+
+  const plain = await browser.newPage({ javaScriptEnabled: false })
+  await plain.context().setOffline(true)
+  await plain.goto(url)
+  assert.equal(await plain.locator('li:visible').count(), 3)
+  assert.ok(await plain.locator('nav').isHidden())
+  await plain.close()
+}
+
 async function cancelDeviceSearch(page: Page) {
   await stallDeviceModel(page)
   const answers = page.locator('#answers')
@@ -1020,6 +1122,7 @@ try {
   await editor.getByText('官方內容工作', { exact: true }).click()
   await click(editor, '建立動畫草案')
   await cancelMediaSelection(editor)
+  const scene = await arrangeScenes(editor)
   editor.on('dialog', (d) => d.accept())
   await click(editor, '核准本機草案')
   const exported = editor.waitForEvent('download')
@@ -1027,10 +1130,13 @@ try {
   const animation = join(tmp, 'animation.html')
   await (await exported).saveAs(animation)
   assert.match(readFileSync(animation, 'utf8'), /@keyframes frame/)
+  assert.ok(readFileSync(animation, 'utf8').includes(scene.path.slice(1)))
+  await checkPlayer(animation, scene.later)
   await click(author, '停止官方動畫')
   await author.getByText('已停止官方改作', { exact: false }).first().waitFor()
   await click(editor, '更新')
   await editor.getByText('作者未開放官方改作').waitFor({ state: 'attached' })
+  assert.equal(await editor.getByText('匯出本機作品').count(), 0)
   const reader = await newPage(2, 390)
   await reader.getByLabel('搜尋專欄').fill('雜湊')
   await wait(300)
