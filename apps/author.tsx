@@ -42,6 +42,7 @@ import {
 } from '../packages/shared.ts'
 import { createKit, send, signature, download, decrypt, encrypt, type Kit } from './keys.ts'
 import { CreditPanel, type Quota } from './credit.tsx'
+import { RecipientHistory, useRecipientReceipts } from './recipients.tsx'
 import type { Credit } from '../packages/quota.ts'
 import {
   Field,
@@ -162,6 +163,7 @@ function Author() {
     [ready, confirm] = useState(false)
   const kit = row ? activeKit : newKit
   const { write, clearWrites } = useWrites()
+  const recipients = useRecipientReceipts()
   const replies = useReplyDrafts(row?.id)
   const { task, busy, alert, setNotice } = useTask()
   const file = useRef<HTMLInputElement>(null)
@@ -194,6 +196,7 @@ function Author() {
   const refresh = async (k: Kit, reconcile = false) => {
     const r = await send<Row>(k, readCommand({ id: k.id, version: 0 }))
     if (r.id !== k.id || !r.revision) throw Error('稿件進度回應不完整')
+    recipients.reconcile(r)
     if (reconcile && newKit?.id === k.id && newKit.key === k.key) {
       const paid = r.submissionOp && unconfirmed.current.get(r.submissionOp)
       // A legacy or unknown receipt retires the kit but proves nothing
@@ -226,7 +229,10 @@ function Author() {
         action,
         row,
         data ?? {},
-        (request) => send(kit, request),
+        (request) =>
+          action === 'recipient'
+            ? recipients.confirm(row, request, () => send(kit, request))
+            : send(kit, request),
         action === 'recipient' ? async () => ({ address: 'wallet:' + randomID() }) : undefined,
       )
       await readReceipt({ kit, message: '操作已完成' })
@@ -527,20 +533,14 @@ function Author() {
               {row.status === 'Published' &&
                 eligibility(row.revision) === '可模擬評級' &&
                 row.royaltyTitle && (
-                  <>
-                    <p>僅測試逐稿隨機地址，不收真實錢包。</p>
-                    <p>公開登記會連結稿費標題與收款地址。改址會留下新舊地址，換回原址也無法消除這段紀錄。</p>
-                    <p className="digest">{row.fixtureRecipient}</p>
-                    <button
-                      onClick={() =>
-                        run('recipient', {
-                          previous: row.fixtureRecipient ?? null,
-                        })
-                      }
-                    >
-                      {row.fixtureRecipient ? '更換合成地址' : '確認合成地址'}
-                    </button>
-                  </>
+                  <RecipientHistory
+                    key={row.recipientHead?.digest}
+                    row={row}
+                    saved={recipients.saved[row.id]}
+                    remember={recipients.remember}
+                    busy={busy}
+                    change={() => run('recipient', { previous: row.fixtureRecipient ?? null })}
+                  />
                 )}
               {row.status === 'Published' &&
                 row.consent?.permissions.map((kind) => (

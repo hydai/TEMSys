@@ -99,6 +99,7 @@ export type Consent = {
   permissions: Medium[]
   signature?: Signature
 }
+export type RecipientHead = { count: number; digest: string }
 export type Row = {
   id: string
   submissionOp?: string
@@ -136,6 +137,7 @@ export type Row = {
   correctionThreads?: Record<string, Thread['state']>
   royaltyTitle?: string
   fixtureRecipient?: string
+  recipientHead?: RecipientHead
   adaptations: {
     id: string
     kind: Medium
