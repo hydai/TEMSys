@@ -10,7 +10,7 @@ const decode64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0))
 
 // A canonical 256-byte RSA value in padded base64, including zero pad bits.
 const rsaValue = z.string().regex(/^[A-Za-z0-9+/]{341}[AQgw]==$/)
-const publicKey = z.strictObject({
+export const publicKey = z.strictObject({
   kty: z.literal('RSA'),
   n: z.string().regex(/^[A-Za-z0-9_-]{341}[AQgw]$/),
   e: z.literal('AQAB'),

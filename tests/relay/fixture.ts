@@ -8,7 +8,8 @@ import { publicIssuer, verifyIsolatedStore } from '../../packages/issuer.ts'
 import { sha } from '../../packages/proofs.ts'
 import { canonical } from '../../packages/shared.ts'
 import { Store, secret } from '../../packages/store.ts'
-import { launcher, verifiedClient } from './client.ts'
+import { launcher } from './client.ts'
+import { labEdition, openEdition, type Edition } from './edition.ts'
 
 type Receipt = {
   type: 'received'
@@ -45,8 +46,10 @@ export function scratch(t?: TestContext) {
   return dir
 }
 
-export async function fixture(t: TestContext, restored?: { parent: string; issuerId: string }) {
-  const files = verifiedClient(authorDir, pin)
+export async function fixture(
+  t: TestContext,
+  restored?: { parent: string; issuerId: string; edition: Edition },
+) {
   // Only this disposable test controller can inspect both stores.
   const parent = restored?.parent ?? scratch()
   const db = new Store(join(parent, 'editorial', 'data'))
@@ -97,6 +100,8 @@ export async function fixture(t: TestContext, restored?: { parent: string; issue
     db.manage('reviewer', 'reviewer', secret())
   }
   const issuerId = restored?.issuerId ?? sha(canonical(publicKey))
+  const edition = restored ? restored.edition : labEdition(pin, publicKey)
+  const verified = openEdition(authorDir, edition, pin, issuerId)
   async function start<T>(role: 'issuer' | 'editorial' | 'forwarder') {
     const relay = role === 'forwarder'
     const child = fork(resolve('tests/relay', relay ? 'forwarder.ts' : 'service.ts'), [role, issuerId], {
@@ -133,9 +138,9 @@ export async function fixture(t: TestContext, restored?: { parent: string; issue
   const trust = {
     issuer: { port: ports.issuer, cert: issuer.cert },
     editorial: { port: ports.editorial, cert: editorial.cert },
-    publicKey,
+    publicKey: verified.publicKey,
   }
-  client = launcher(files, trust)
+  client = launcher(verified, trust)
   client.listen(0, '127.0.0.1')
   await once(client, 'listening')
   const origin = 'http://127.0.0.1:' + (client.address() as AddressInfo).port

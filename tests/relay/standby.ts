@@ -69,7 +69,17 @@ export async function rehearse(
       editor.close()
     }
 
-    const { origin, db, trust, logBytes } = await fixture(t, { parent, issuerId })
+    // Restoration must reuse the approved release, never mint a replacement.
+    const { edition } = material
+    await assert.rejects(
+      fixture(t, {
+        parent,
+        issuerId,
+        edition: { ...edition, approval: { ...edition.approval, releaseId: '0'.repeat(64) } },
+      }),
+      /指定發行版本/,
+    )
+    const { origin, db, trust, logBytes } = await fixture(t, { parent, issuerId, edition })
     const elapsed = Math.round(performance.now() - start)
     const post = (path: string, body: unknown) =>
       fetch(origin + '/api/' + path, {

@@ -6,7 +6,8 @@ import { createServer, type AddressInfo } from 'node:net'
 import { once } from 'node:events'
 import { sha } from '../../packages/proofs.ts'
 import { finishCredit, prepareCredit, type Pending } from '../../packages/quota.ts'
-import { exchange, verifiedClient } from './client.ts'
+import { verifiedClient } from '../../packages/author-release.ts'
+import { exchange } from './client.ts'
 import { fixture, scratch, authorDir, pin } from './fixture.ts'
 
 test('a substituted author program fails even with a replaced checksum list', (t) => {
