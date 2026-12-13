@@ -270,6 +270,7 @@ export async function rehearse(
         elapsed +
         ' ms. Detected a joint recipient rollback with a separately kept code. One interrupted issuance recovered, three total spends.',
     )
+    return { db, elapsed, payment, fresh }
   } finally {
     t.after(() => rmSync(parent, { force: true, recursive: true }))
   }

@@ -24,6 +24,8 @@
     "lab:royalty": "node --test tests/royalty.test.ts tests/royalty-privacy.test.ts tests/recipients.test.ts",
     "prelab:recovery": "npm run build",
     "lab:recovery": "node --test tests/relay/recovery.test.ts",
+    "prelab:handoff": "npm run build",
+    "lab:handoff": "TEM_LAB_HANDOFF=1 node --test tests/relay/recovery.test.ts",
     "pretest": "npm run build",
     "pree2e": "npm run build",
     "membership": "node tools/membership.ts",
