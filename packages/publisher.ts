@@ -328,7 +328,20 @@ function stageCatalog(db: Store, dir: string, catalog: Catalog, action: string) 
   write(
     dir,
     'README.md',
-    '# TEM 文章庫\n\n請從獨立來源核對出版者公鑰與建置工具。使用 Node.js 24 執行下列指令，參數為另行核對的公鑰及新的輸出目錄。\n\n    node reader/rebuild.mjs <publisher-key> ../site\n\n文章依各版 metadata 與圖片權利清單授權。保留署名、來源與修改說明。程式碼授權請見 reader/LICENSE。\n',
+    `# TEM 文章庫
+
+請從獨立來源核對出版公鑰、建置器與驗證工具。使用 Node.js 24.13 以上版本重建至新目錄。
+
+    node reader/rebuild.mjs <publisher-key> ../site
+
+從重建結果核對指定文章和版次。若已解開原文庫或離線包，可直接以解開的目錄取代 ../site。
+
+    node reader/verify.mjs ../site <publisher-key> <article-id> <edition>
+
+結果只反映指定快照。若另有已核對摘要的參照目錄，可在指令末尾加上 --against <reference-dir> <snapshot-sha256> 查核後續更正或撤稿。
+
+文章依各版 metadata 與圖片權利清單授權。保留署名、來源與修改說明。程式碼授權請見 reader/LICENSE。
+`,
   )
   inspect(dir, new Set([db.get('public')!]))
   git(dir, 'add', '--all', '--', '.')

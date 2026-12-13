@@ -964,6 +964,9 @@ try {
   await reader.locator('.citation').first().click()
   assert.match(reader.url(), /v1\/index.html#passage-/)
   assert.match(await reader.locator(':target').innerText(), /雜湊/)
+  await reader.getByText('離線驗證發表紀錄').click()
+  assert.match(await reader.locator('details code').first().innerText(), /verify\.mjs .* [a-f0-9]{32} 1$/)
+  assert.equal(await reader.getByText('驗證工具').getAttribute('href'), '../../../reader/verify.mjs')
   await reader.goBack()
   await reader.getByLabel('搜尋專欄').fill('雜湊')
   await reader.locator('.entry').first().click()
@@ -976,8 +979,11 @@ try {
     'inline',
   )
   assert.ok(!(await reader.locator('.katex-html').innerText()).includes('parallel'))
+  await reader.getByText('離線驗證發表紀錄').click()
+  assert.equal(await reader.getByText('驗證工具').getAttribute('href'), '../../reader/verify.mjs')
   await reader.screenshot({ path: screens + '/reader.png', fullPage: true })
   const bundle = unzipSync(readFileSync(join(tmp, 'site', 'offline.zip')))
+  assert.deepEqual(Buffer.from(bundle['reader/verify.mjs']), readFileSync('dist/reader/verify.mjs'))
   const extracted = join(tmp, 'offline')
   for (const [name, bytes] of Object.entries(bundle)) {
     const path = resolve(extracted, name)

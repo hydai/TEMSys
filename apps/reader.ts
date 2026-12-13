@@ -15,7 +15,7 @@ if (!key || !output || existsSync(output) || !/^https?:\/\/[a-zA-Z0-9.-]+(:\d+)?
   throw Error('請指定已核對的公鑰、新輸出資料夾與選用的網址')
 const dir = resolve('.'),
   out = resolve(output)
-const { editions, catalog, batch, glossary } = inspect(dir, new Set([key]))
+const { editions, catalog, batch, glossary, snapshot } = inspect(dir, new Set([key]))
 const assets = TEM_READER_ASSETS.map(([name, digest]) => {
   const bytes = readFileSync(join(dir, 'reader', name))
   if (sha(bytes) !== digest) throw Error('閱讀器檔案不符 ' + name)
@@ -36,6 +36,18 @@ const taipei = new Intl.DateTimeFormat('sv-SE', {
 })
 const date = (t: number) => taipei.format(t)
 const articleURL = (e: Edition) => 'read/' + e.item.article + '/'
+function evidence(prefix: string, article: string, entry?: Edition['entry']) {
+  const instructions = entry
+    ? `<p>第 ${entry.number} 版${entry.authorHash ? '附有作者簽章' : '未附作者簽章'}。解開原文庫後，以 Node.js 24 核對這一版的內容、簽章與批次收錄。</p>
+<p class="digest"><code>node verify.mjs 原文庫目錄 出版公鑰 ${article} ${entry.number}</code></p>`
+    : '<p>先前保存的版本仍可驗證。比對本次目錄時，請使用原有的文章編號和版次。</p>'
+  return `<details><summary>離線驗證發表紀錄</summary>
+<p>請先從獨立管道核對<a download href="${prefix}reader/verify.mjs">驗證工具</a>與<a href="${prefix}publisher.pub">出版公鑰</a>。</p>
+${instructions}
+<p class="digest">文章編號　${article}</p>
+<p class="digest">目錄與詞典摘要　${snapshot}</p>
+<p>結果只反映指定快照。要查核後續更正或撤稿，請另行核對參照快照的摘要，在指令末尾加上 <code>--against 參照目錄 摘要</code>。</p></details>`
+}
 function page(title: string, p: string, content: string, lang = 'zh-TW') {
   const body =
     `<!doctype html><html lang="` +
@@ -149,7 +161,9 @@ for (const e of editions) {
         item.entries
           .map((v) => '<a href="' + prefix + link + 'v' + v.number + '/index.html">v' + v.number + '</a>')
           .join('　') +
-        '</p></article>',
+        '</p>' +
+        evidence(prefix, item.article, entry) +
+        '</article>',
       d.language,
     )
   }
@@ -177,7 +191,9 @@ for (const i of catalog.filter((x) => x.removed)) {
         date(i.removed) +
         '</p><p>' +
         escape(i.reason) +
-        '</p></article>',
+        '</p>' +
+        evidence(p, i.article) +
+        '</article>',
     )
   writePage('read/' + i.article + '/index.html', html('../../'))
   for (const v of i.entries)
