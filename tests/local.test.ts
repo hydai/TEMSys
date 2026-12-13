@@ -205,7 +205,8 @@ test(
     const dir = mkdtempSync(resolve('.local', 'build-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     copyFileSync('LICENSE', resolve(dir, 'LICENSE'))
-    for (const name of ['node_modules', 'apps', 'packages']) symlinkSync(resolve(name), resolve(dir, name))
+    for (const name of ['node_modules', 'apps', 'packages', 'tools'])
+      symlinkSync(resolve(name), resolve(dir, name))
     mkdirSync(resolve(dir, 'dist/reader'), { recursive: true })
     const canary = resolve(dir, 'dist/reader/obsolete.txt')
     writeFileSync(canary, 'PRIVATE_CANARY')
@@ -213,6 +214,7 @@ test(
     assert.equal(result.status, 0, result.stderr)
     assert.equal(existsSync(canary), false)
     assert.ok(existsSync(resolve(dir, 'dist/reader/rebuild.mjs')))
+    assert.ok(existsSync(resolve(dir, 'dist/reader/verify.mjs')))
   },
 )
 

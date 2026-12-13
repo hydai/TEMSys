@@ -57,7 +57,20 @@ for (const mode of ['author', 'staff', 'reader']) {
         js: "import {createRequire} from 'node:module';const require=createRequire(import.meta.url);",
       },
     })
-    writeFileSync(folder + '/NOTICE.txt', notices({ ...search.metafile.inputs, ...reader.metafile.inputs }))
+    const verifier = await build({
+      entryPoints: ['tools/verify-publication.ts'],
+      metafile: true,
+      platform: 'node',
+      format: 'esm',
+      bundle: true,
+      target: 'node24',
+      minify: true,
+      outfile: folder + '/verify.mjs',
+    })
+    writeFileSync(
+      folder + '/NOTICE.txt',
+      notices({ ...search.metafile.inputs, ...reader.metafile.inputs, ...verifier.metafile.inputs }),
+    )
     // Bind the exact distribution to the builder that readers verify separately.
     const assets = list(folder).map((file) => [file, sha(readFileSync(join(folder, file)))])
     writeFileSync(
