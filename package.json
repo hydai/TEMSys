@@ -19,6 +19,8 @@
     "lab:relay": "node --test tests/relay/*.test.ts",
     "prelab:release": "npm run build",
     "lab:release": "node --test tests/relay/release.test.ts",
+    "prelab:padding": "npm run build",
+    "lab:padding": "node --test tests/relay/padding.test.ts",
     "prelab:recovery": "npm run build",
     "lab:recovery": "node --test tests/relay/recovery.test.ts",
     "pretest": "npm run build",
