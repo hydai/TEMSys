@@ -1,6 +1,7 @@
 import { keccak_256 } from '@noble/hashes/sha3.js'
 import { z } from 'zod'
 import { canonical, encode, hex } from './shared.ts'
+import { verifyRecipientHistory, type RecipientReceipt } from './recipients.ts'
 const rating = z.union([z.literal(20), z.literal(40), z.literal(60), z.literal(80)])
 export const simulationSchema = z.strictObject({
   levels: z.array(rating).max(10),
@@ -43,7 +44,9 @@ export type Event = {
   | { type: 'revoke' }
 )
 type Case = { title: string; recipient: string; levels: number[]; claimed: boolean; revoked: boolean }
-type Approval = { title: string; route: 'admin' | 'mail'; recipients: readonly string[] }
+type Approval = { title: string; route: 'admin' | 'mail' } & (
+  { recipients: readonly string[] } | { article: string; receipt: RecipientReceipt }
+)
 
 function project(
   events: Event[],
@@ -55,7 +58,7 @@ function project(
     votes = new Set<string>(),
     cases = new Map<string, Case>()
   const expectedTitle = approval && royaltyTitle(approval.title).title
-  let approved = 0
+  const recipients: string[] = []
   const amount = (c: Case) =>
     c.levels.length
       ? (BigInt(c.levels.reduce((a, b) => a + b, 0)) * 10n ** BigInt(decimals)) / BigInt(c.levels.length)
@@ -81,11 +84,12 @@ function project(
     // Apply the desk's single-article policy only to unique, canonical events.
     if (approval) {
       if (title !== expectedTitle) throw Error('稿費標題不符')
-      if (e.type === 'register' && (approved !== 0 || e.route !== approval.route))
+      if (e.type === 'register' && (recipients.length !== 0 || e.route !== approval.route))
         throw Error('登記方式或次數不符')
       if (e.type === 'register' || e.type === 'update') {
-        if (e.recipient !== approval.recipients[approved]) throw Error('收款地址未經確認')
-        approved++
+        if ('recipients' in approval && e.recipient !== approval.recipients[recipients.length])
+          throw Error('收款地址未經確認')
+        recipients.push(e.recipient)
       }
     }
     const c = cases.get(title)
@@ -124,7 +128,16 @@ function project(
         throw Error('未知事件')
     }
   }
-  if (approval && (!approved || approved !== approval.recipients.length)) throw Error('收款地址紀錄缺漏')
+  if (approval) {
+    if (!recipients.length) throw Error('收款地址紀錄缺漏')
+    if ('receipt' in approval)
+      verifyRecipientHistory(approval.receipt, {
+        article: approval.article,
+        title: expectedTitle,
+        recipients,
+      })
+    else if (recipients.length !== approval.recipients.length) throw Error('收款地址紀錄缺漏')
+  }
   return [...cases.values()].map((c) => ({
     mode: 'simulation',
     network: 'local',

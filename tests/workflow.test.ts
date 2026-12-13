@@ -16,6 +16,7 @@ import { dirname, join, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
 import { staffReceipt } from '../apps/receipts.ts'
+import { advanceRecipient, checkReceipt, recipientHead } from '../packages/recipients.ts'
 import { PNG } from 'pngjs'
 import { unzipSync } from 'fflate'
 import { redeem } from '../packages/quota.ts'
@@ -934,9 +935,28 @@ test('signed recipient changes keep previous addresses reserved for their own ar
   const first = 'wallet:' + randomID()
   const next = 'wallet:' + randomID()
   const claim = (address: string) => other(writer, 'recipient', { address, previous: null })
-  run(author, 'recipient', { address: first, previous: null })
+  const { article, royaltyTitle: title } = row()
+  const registration = action('recipient', { address: first, previous: null })
+  writerAction(db, envelope(author, registration))
+  const initial = advanceRecipient(article, title!, first)
+  assert.deepEqual(row().recipientHead, recipientHead(initial))
+  assert.deepEqual(writerAction(db, envelope(author, registration)), {
+    ok: true,
+    duplicate: true,
+    id: row().id,
+  })
+  assert.deepEqual(row().recipientHead, recipientHead(initial))
   assert.throws(() => claim(first), /更新/)
   run(author, 'recipient', { address: next, previous: first })
+  const local = advanceRecipient(article, title!, next, initial)
+  assert.deepEqual(checkReceipt(row(), local), local)
+  assert.equal('recipientHead' in run('editor', 'read'), false)
+  assert.equal('recipientHead' in run('referee', 'read'), false)
+  assert.ok(!JSON.stringify(row()).includes(first))
+  assert.ok(!JSON.stringify(overview(db, db.user('keeper')!)).includes(local.digest))
+  assert.ok(!JSON.stringify(db.all('SELECT * FROM outbox')).includes(local.digest))
+  assert.throws(() => run(author, 'recipient', { address: first, previous: first }), /更新/)
+  assert.deepEqual(checkReceipt(row(), local), local)
   assert.throws(() => claim(first), /更新/)
   assert.throws(() => claim(next), /更新/)
   assert.equal(db.getPaper(second)!.row.fixtureRecipient, undefined)
@@ -949,6 +969,9 @@ test('signed recipient changes keep previous addresses reserved for their own ar
   const restored = new Store(target, db.clock)
   try {
     resume(restored)
+    const recovered = restored.getPaper(row().id)!.row
+    assert.deepEqual(checkReceipt(recovered, local), local)
+    assert.equal(checkReceipt(recovered, initial), undefined)
     const request = {
       ...action('recipient', { address: first, previous: null }, restored.getPaper(second)!.row.version),
       id: second,
@@ -961,9 +984,11 @@ test('signed recipient changes keep previous addresses reserved for their own ar
   }
   // Simulate an existing installation whose active address predates the
   // reservation ledger. Replacing it must still reserve the old digest.
+  db.save({ ...row(), recipientHead: undefined })
   db.run('DELETE FROM settings WHERE k=?', 'recipient/' + sha(next))
   run(author, 'recipient', { address: first, previous: next })
   assert.equal(row().fixtureRecipient, first)
+  assert.equal(row().recipientHead, undefined)
   assert.equal(db.get('recipient/' + sha(next)), row().article)
   assert.throws(() => claim(next), /更新/)
   claim('wallet:' + randomID())

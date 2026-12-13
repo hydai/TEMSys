@@ -7,6 +7,7 @@ import { renderedText } from './passages.ts'
 import { adaptation, storyboard } from './media.ts'
 import { render } from './render.ts'
 import { simulate, simulationSchema } from './royalty.ts'
+import { advanceRecipient, fixtureAddress, recipientHead } from './recipients.ts'
 import {
   actionSchema,
   authorization,
@@ -82,11 +83,12 @@ export function overview(db: Store, s: Staff) {
 function view(r: Row, a: Actor) {
   // Only the submitting author needs the receipt. Never expose the rollback
   // snapshot, which also contains IDs of internal discussions.
-  const { correctionThreads, submissionOp, ...visible } = r
+  const { correctionThreads, submissionOp, recipientHead, ...visible } = r
   if (!author(a)) return visible
   return {
     ...visible,
     submissionOp,
+    recipientHead,
     editor: '',
     reviewers: [],
     votes: [],
@@ -776,7 +778,7 @@ function execute(db: Store, a: Actor, b: Action): object {
       state('Published')
       ensure(r.royaltyTitle && !db.royaltyTitleTaken(r.id, r.royaltyTitle), '稿費標題待核對', 409)
       const { address, previous } = z
-        .strictObject({ address: z.string().regex(/^wallet:[a-f0-9]{32}$/), previous: z.string().nullable() })
+        .strictObject({ address: fixtureAddress, previous: fixtureAddress.nullable() })
         .parse(data)
       ensure(
         (r.fixtureRecipient ?? null) === previous &&
@@ -792,6 +794,12 @@ function execute(db: Store, a: Actor, b: Action): object {
         const owner = db.get(key)
         ensure(!owner || owner === r.article, conflict, 409)
         if (!owner) db.set(key, r.article)
+      }
+      // Existing recipients without a checkpoint predate this history.
+      // Never turn one of their later changes into a first registration.
+      ensure(previous !== null || !r.recipientHead, conflict, 409)
+      if (previous === null || r.recipientHead) {
+        r.recipientHead = recipientHead(advanceRecipient(r.article, r.royaltyTitle, address, r.recipientHead))
       }
       r.fixtureRecipient = address
       msg = '合成地址已確認，未送出交易'
