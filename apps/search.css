@@ -1,0 +1,36 @@
+#search-hint {
+  display: block;
+  margin-bottom: 12px;
+}
+#found {
+  color: var(--teal);
+  font-weight: 600;
+}
+.reader .entry {
+  overflow-wrap: anywhere;
+}
+.topic-terms,
+.topic-passage {
+  display: block;
+  margin-top: 10px;
+}
+.topic-terms {
+  color: var(--teal);
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+.topic-passage {
+  max-width: 76ch;
+  margin-bottom: 12px;
+  border-left: 3px solid #d97750;
+  padding-left: 14px;
+  line-height: 1.85;
+}
+.reader mark {
+  color: inherit;
+  background: #ffeac4;
+}
+.topic-empty {
+  padding: 22px 0;
+  color: var(--muted);
+}
