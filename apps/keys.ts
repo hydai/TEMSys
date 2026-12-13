@@ -1,6 +1,7 @@
 import { encode, randomID, authorization, type Action, keySchema, id, statuses } from '../packages/shared.ts'
 import { z } from 'zod'
 import { post, UnconfirmedWrite } from './ui.tsx'
+import { backupKey } from './backup.ts'
 import type { Packet } from '../packages/quota.ts'
 export type Kit = { id: string; secret: string; key: string }
 const pack = (bytes: ArrayBuffer) =>
@@ -28,17 +29,6 @@ export async function signature(kit: Kit, value: string) {
   )
   return { key: kit.key, signature: pack(await crypto.subtle.sign('Ed25519', key, encode(value))) }
 }
-async function wrap(password: string, salt: string) {
-  if (password.length < 12) throw Error('復原密碼至少需要 12 個字元')
-  const key = await crypto.subtle.importKey('raw', encode(password), 'PBKDF2', false, ['deriveKey'])
-  return crypto.subtle.deriveKey(
-    { name: 'PBKDF2', iterations: 600000, salt: encode(salt), hash: 'SHA-256' },
-    key,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt'],
-  )
-}
 async function seal(value: Kit | Packet, password: string, purpose: string) {
   const salt = randomID(),
     iv = crypto.getRandomValues(new Uint8Array(12))
@@ -49,7 +39,7 @@ async function seal(value: Kit | Packet, password: string, purpose: string) {
     cipher: pack(
       await crypto.subtle.encrypt(
         { name: 'AES-GCM', iv, additionalData: encode(purpose) },
-        await wrap(password, salt),
+        await backupKey(password, encode(salt)),
         encode(JSON.stringify(value)),
       ),
     ),
@@ -62,7 +52,7 @@ async function unseal(file: string, password: string, purpose: string) {
     new TextDecoder().decode(
       await crypto.subtle.decrypt(
         { name: 'AES-GCM', iv: unpack(iv), additionalData: encode(purpose) },
-        await wrap(password, salt),
+        await backupKey(password, encode(salt)),
         unpack(cipher),
       ),
     ),
@@ -111,7 +101,7 @@ export async function send<T>(kit: Kit, request: Action) {
     throw new UnconfirmedWrite()
   return result
 }
-export function download(name: string, s: string) {
+export function download(name: string, s: string | Blob) {
   const a = document.createElement('a')
   a.href = URL.createObjectURL(new Blob([s], { type: 'application/octet-stream' }))
   a.download = name
