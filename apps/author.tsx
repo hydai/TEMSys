@@ -529,6 +529,7 @@ function Author() {
                 row.royaltyTitle && (
                   <>
                     <p>僅測試逐稿隨機地址，不收真實錢包。</p>
+                    <p>公開登記會連結稿費標題與收款地址。改址會留下新舊地址，換回原址也無法消除這段紀錄。</p>
                     <p className="digest">{row.fixtureRecipient}</p>
                     <button
                       onClick={() =>

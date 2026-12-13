@@ -1,5 +1,18 @@
 import { keccak_256 } from '@noble/hashes/sha3.js'
+import { z } from 'zod'
 import { canonical, encode, hex } from './shared.ts'
+const rating = z.union([z.literal(20), z.literal(40), z.literal(60), z.literal(80)])
+export const simulationSchema = z.strictObject({
+  levels: z.array(rating).max(10),
+  route: z.enum(['mail', 'admin']),
+  claim: z.boolean(),
+})
+const credential = z.strictObject({
+  number: z.int().min(1).max(999),
+  titleHash: z.string(),
+  from: z.literal('fixture'),
+  matched: z.literal(true),
+})
 export function royaltyTitle(value: string) {
   const title = value
     .replace(/[\u200b-\u200d\u2060\ufeff]/g, '')
@@ -30,10 +43,19 @@ export type Event = {
   | { type: 'revoke' }
 )
 type Case = { title: string; recipient: string; levels: number[]; claimed: boolean; revoked: boolean }
-export function replay(events: Event[], canonicalBlocks: Map<number, string>, decimals = 6) {
+type Approval = { title: string; route: 'admin' | 'mail'; recipients: readonly string[] }
+
+function project(
+  events: Event[],
+  canonicalBlocks: Map<number, string>,
+  decimals: number,
+  approval?: Approval,
+) {
   const seen = new Map<string, string>(),
     votes = new Set<string>(),
     cases = new Map<string, Case>()
+  const expectedTitle = approval && royaltyTitle(approval.title).title
+  let approved = 0
   const amount = (c: Case) =>
     c.levels.length
       ? (BigInt(c.levels.reduce((a, b) => a + b, 0)) * 10n ** BigInt(decimals)) / BigInt(c.levels.length)
@@ -56,20 +78,23 @@ export function replay(events: Event[], canonicalBlocks: Map<number, string>, de
     }
     seen.set(key, value)
     const { title, id } = royaltyTitle(e.title)
+    // Apply the desk's single-article policy only to unique, canonical events.
+    if (approval) {
+      if (title !== expectedTitle) throw Error('稿費標題不符')
+      if (e.type === 'register' && (approved !== 0 || e.route !== approval.route))
+        throw Error('登記方式或次數不符')
+      if (e.type === 'register' || e.type === 'update') {
+        if (e.recipient !== approval.recipients[approved]) throw Error('收款地址未經確認')
+        approved++
+      }
+    }
     const c = cases.get(title)
     if ('recipient' in e && !/^wallet:[a-z0-9-]+$/i.test(e.recipient)) throw Error('僅接受合成地址')
     if (e.type === 'register') {
       if (c && !c.revoked) throw Error('同名登記')
-      if (
-        e.route === 'mail' &&
-        (!e.mail?.matched ||
-          e.mail.from !== 'fixture' ||
-          e.mail.titleHash !== id ||
-          !Number.isInteger(e.mail.number) ||
-          e.mail.number < 1 ||
-          e.mail.number > 999)
-      )
-        throw Error('合成憑證不符')
+      if (e.route === 'mail') {
+        if (credential.safeParse(e.mail).data?.titleHash !== id) throw Error('合成憑證不符')
+      } else if (e.route !== 'admin' || 'mail' in e) throw Error('登記方式與憑證不符')
       cases.set(title, { title, recipient: e.recipient, levels: [], claimed: false, revoked: false })
       continue
     }
@@ -77,7 +102,7 @@ export function replay(events: Event[], canonicalBlocks: Map<number, string>, de
     switch (e.type) {
       case 'review': {
         const vote = id + '/' + e.nullifier
-        if (![20, 40, 60, 80].includes(e.level) || !e.nullifier || votes.has(vote))
+        if (!rating.safeParse(e.level).success || !e.nullifier || votes.has(vote))
           throw Error('重複或無效評級')
         votes.add(vote)
         c.levels.push(e.level)
@@ -99,6 +124,7 @@ export function replay(events: Event[], canonicalBlocks: Map<number, string>, de
         throw Error('未知事件')
     }
   }
+  if (approval && (!approved || approved !== approval.recipients.length)) throw Error('收款地址紀錄缺漏')
   return [...cases.values()].map((c) => ({
     mode: 'simulation',
     network: 'local',
@@ -112,20 +138,34 @@ export function replay(events: Event[], canonicalBlocks: Map<number, string>, de
     status: c.revoked ? '已撤銷' : c.claimed ? '模擬已領' : c.levels.length >= 2 ? '模擬可領' : '評級中',
   }))
 }
-export function simulate(
+export function replay(events: Event[], canonicalBlocks: Map<number, string>, decimals = 6) {
+  return project(events, canonicalBlocks, decimals)
+}
+export function reconcileRegistration(
+  events: Event[],
+  canonicalBlocks: Map<number, string>,
+  approval: Approval,
+) {
+  return { ...project(events, canonicalBlocks, 6, approval)[0], route: approval.route }
+}
+const fixtureBlock = { block: 1, hash: 'x' } as const
+function fixtureChain() {
+  return new Map<number, string>([[fixtureBlock.block, fixtureBlock.hash]])
+}
+export function simulationEvents(
   title: string,
   route: 'admin' | 'mail',
   levels: number[],
   claim: boolean,
-  recipient = 'wallet:sample',
+  recipients: readonly string[],
 ) {
+  if (!recipients.length) throw Error('收款地址紀錄缺漏')
   const base = {
     network: 'local',
     contract: 'fixture-v2',
     tx: 'synthetic',
-    block: 1,
+    ...fixtureBlock,
     order: 0,
-    hash: 'x',
     title,
   } as const
   const e: Event[] = [
@@ -134,15 +174,41 @@ export function simulate(
       type: 'register',
       index: 0,
       route,
-      recipient,
-      mail: { number: 1, titleHash: royaltyTitle(title).id, from: 'fixture', matched: true },
+      recipient: recipients[0],
+      ...(route === 'mail' && {
+        mail: { number: 1, titleHash: royaltyTitle(title).id, from: 'fixture' as const, matched: true },
+      }),
     },
   ]
   levels.forEach((level, i) =>
     e.push({ ...base, index: i + 1, type: 'review', level, nullifier: 'demo-' + i }),
   )
-  const blocks = new Map([[1, 'x']])
+  for (let i = 1; i < recipients.length; i++) {
+    e.push({
+      ...base,
+      index: e.length,
+      type: 'update',
+      previous: recipients[i - 1],
+      recipient: recipients[i],
+    })
+  }
   if (claim)
-    e.push({ ...base, index: e.length, type: 'claim', recipient, amount: replay(e, blocks)[0].units })
-  return replay(e, blocks)[0]
+    e.push({
+      ...base,
+      index: e.length,
+      type: 'claim',
+      recipient: recipients.at(-1)!,
+      amount: replay(e, fixtureChain())[0].units,
+    })
+  return e
+}
+export function simulate(
+  title: string,
+  route: 'admin' | 'mail',
+  levels: number[],
+  claim: boolean,
+  recipient = 'wallet:sample',
+) {
+  const events = simulationEvents(title, route, levels, claim, [recipient])
+  return reconcileRegistration(events, fixtureChain(), { title, route, recipients: [recipient] })
 }
