@@ -47,7 +47,14 @@ import {
   git,
 } from '../packages/publisher.ts'
 import { recover, snapshot, resume, purge } from '../packages/recovery.ts'
-import { inspect, list, trustMessage, authorHash, readerDigest } from '../packages/archive.ts'
+import {
+  inspect,
+  list,
+  trustMessage,
+  authorHash,
+  readerDigest,
+  verifyPublication,
+} from '../packages/archive.ts'
 import {
   reconcileRegistration,
   simulate,
@@ -468,7 +475,30 @@ test('authorized release recovers Git write, independent build, consent, correct
   assert.match(html, /katex/)
   assert.match(html, /shiki/)
   assert.match(html, /image-1.png/)
+  const key = db.get('public')!
+  const article = row().article
+  const proof = JSON.parse(
+    execFileSync(
+      process.execPath,
+      ['--permission', '--allow-fs-read=' + out, resolve('dist/reader/verify.mjs'), out, key, article, '1'],
+      {
+        cwd: tmp,
+        encoding: 'utf8',
+      },
+    ),
+  )
+  assert.equal(proof.root, row().releases[0].root)
+  assert.equal(proof.author, signer.key)
+  assert.equal(proof.batch.root, batch!.root)
+  assert.ok(html.includes(proof.archive.snapshot))
+  assert.match(html, /附有作者簽章/)
+  const reference = () => ({ dir: here(db), snapshot: inspect(here(db), trusted).snapshot })
+  const compare = () => verifyPublication(out, key, article, 1, reference()).comparison
   checkOfflineArchive(out)
+  const imagePath = join(out, editions[0].path, 'assets/image-1.png')
+  writeFileSync(imagePath, 'changed')
+  assert.throws(() => verifyPublication(out, key, article, 1))
+  writeFileSync(imagePath, Buffer.from(data, 'base64'))
   const privates = [row().id, author.key, draft.explanation, 'NEVER_EXPORT']
   for (const file of list(out).filter((f) => /\.(json|html|md|txt)$/.test(f))) {
     const s = readFileSync(join(out, file), 'utf8')
@@ -501,6 +531,10 @@ test('authorized release recovers Git write, independent build, consent, correct
   assert.equal(readFileSync(join(dir, 'mirror', 'LATEST'), 'utf8'), row().releases[1].commit)
   assert.equal(row().royaltyTitle, title)
   assert.equal(row().revision.previous, row().releases[0].root)
+  assert.equal(compare()?.status, 'superseded')
+  const corrected = verifyPublication(resolve(dir, readlinkSync(join(dir, 'site'))), key, article, 2)
+  assert.equal(corrected.previous, proof.root)
+  assert.equal(corrected.author, null)
   const safe = join(tmp, 'newer')
   renameSync(here(db), safe)
   renameSync(clone, here(db))
@@ -515,6 +549,11 @@ test('authorized release recovers Git write, independent build, consent, correct
   assert.match(readFileSync(join(dir, 'site', page), 'utf8'), /已撤稿.*2026-12-13/)
   checkOfflineArchive(join(dir, 'site'))
   assert.equal(inspect(here(db), trusted).editions.length, 0)
+  assert.equal(compare()?.status, 'retracted')
+  assert.ok(readFileSync(join(dir, 'site', page), 'utf8').includes(reference().snapshot))
+  assert.throws(() =>
+    verifyPublication(out, key, article, 1, { dir: here(db), snapshot: corrected.archive.snapshot }),
+  )
   assert.equal(readFileSync(join(dir, 'site', 'search.json'), 'utf8').includes('更正標題'), false)
 })
 test('backups require the checked out main branch even with a valid signed catalog', async (t) => {
@@ -1409,10 +1448,16 @@ test('standalone rebuilds distribute only the original reader assets', async (t)
     const files = unzipSync(readFileSync(join(out, name)))
     for (const file of extras) assert.ok(!(file in files))
     assert.ok(files['reader/rebuild.mjs'] && files['reader/NOTICE.txt'])
+    assert.deepEqual(Buffer.from(files['reader/verify.mjs']), readFileSync('dist/reader/verify.mjs'))
   }
   for (const file of extras) assert.equal(readFileSync(join(source, file), 'utf8'), 'LOCAL_ONLY')
-  writeFileSync(join(source, 'reader/search.js'), 'changed')
-  assert.throws(() => rebuild(join(tmp, 'changed')), /閱讀器檔案不符/)
+  for (const name of ['search.js', 'verify.mjs']) {
+    const asset = join(source, 'reader', name)
+    const original = readFileSync(asset)
+    writeFileSync(asset, 'changed')
+    assert.throws(() => rebuild(join(tmp, 'changed')), /閱讀器檔案不符/)
+    writeFileSync(asset, original)
+  }
 })
 
 test('reader builds and both downloads exclude ignored files from the shared checkout', async (t) => {
