@@ -117,6 +117,37 @@ python3 -m http.server 4180 --bind 127.0.0.1
 
 在全新資料夾執行，建置器拒絕覆寫目的地。亦可解開原文庫直接執行 `node reader/rebuild.mjs`。請先核對建置器來源。新版只帶入建置器列出的閱讀器資產，缺檔或摘要不符時請從可信來源重新取得完整套件。可選的第三個參數為站點來源網址，供 RSS 及 sitemap 使用，預設 `https://example.invalid`。打包工具會重新驗證版本、檔案、授權、簽章及目前目錄，輸出 `batch.json` 供驗證收錄。完整 Git 歷史仍可能保存已撤稿內容。
 
+### 離線驗證發表紀錄
+
+想核對手上的文章時，在文章頁展開「離線驗證發表紀錄」，記下公開的 32 位文章編號及版次。這裡用的是公開版次，首次出刊為 1，即使作者在審稿時已改過多次。請先經獨立管道核對出版公鑰與驗證工具。封存檔裡的 `publisher.pub`、指令碼及校驗清單都可能一起遭替換。
+
+1. 從可信的 TEMSys 程式碼執行 `npm ci`、`npm run build`，使用產出的 `dist/reader/verify.mjs`。也可直接用另行核對過 SHA-256 的 `reader/verify.mjs`，只需 Node.js 24.13 以上版本，驗證時不用安裝套件或連線。不要執行未核對來源的封存程式。
+2. 解開 `source.zip` 或 `offline.zip` 到新資料夾。若只有 Git 內容庫，先依上節重建以產生 `batch.json`。若只保存單篇，根目錄保留 `publisher.pub`、`catalog.sig`、`catalog.json`、`glossary.json` 和 `batch.json`，另保留完整的 `articles/<文章編號>/v<版次>/`。一律使用實際目錄，避免符號連結。
+3. 回到可信的專案根目錄。下例假設原文庫已解至 `.local/original`，獨立保存的公鑰與文章編號分別放在 `.local/trusted/publisher.pub` 與 `.local/trusted/article-id`。
+
+```sh
+key=$(cat .local/trusted/publisher.pub)
+article=$(cat .local/trusted/article-id)
+node dist/reader/verify.mjs .local/original "$key" "$article" 1
+```
+
+成功時會輸出一行 JSON。`root` 可與指定版次的摘要比對。`author` 是選填的公開簽章金鑰，`null` 代表未加簽。`batch` 列出批次根、大小、索引和收錄路徑。`zkCount` 只計算正文裡的小寫 `zk` 子字串，沒有隱藏文章或證明作者身分。`archive` 描述原文庫的快照，`comparison` 預設為 `null`。
+
+若想查同一篇文章後來是否更正或撤稿，另備一份已核對來源及時點的參照快照。參照目錄只需 `publisher.pub`、`catalog.sig`、`catalog.json` 與 `glossary.json`。從獨立管道取得參照快照的「目錄與詞典摘要」並另存。摘要計算方式見 [S15](extensions.md#s15-發表證明)。
+
+```sh
+snapshot=$(cat .local/trusted/reference.sha256)
+node dist/reader/verify.mjs .local/original "$key" "$article" 1 --against .local/reference "$snapshot"
+```
+
+| `status` | 對該快照的解讀 |
+| --- | --- |
+| `latest-in-snapshot` | 指定版次是這份目錄中該文的最後一版 |
+| `superseded` | 目錄已收錄更新的版次，`latest` 為最後的版號 |
+| `retracted` | 參照目錄記載撤稿，原本保存的發表證據仍有效 |
+
+結束碼 `0` 表示指定版次的發表證據與所提供的參照通過核對，仍要讀取狀態才能判斷是否撤稿。`1` 表示驗證失敗，`2` 表示指令用法錯誤。單篇驗證不涵蓋其他版次的內文、閱讀器、Git 歷史或即時出刊狀態。
+
 若只換回過期的 Git 鏡像，執行 `site`、`mirror` 或 `unquarantine` 會因發行或撤稿記錄不符而中止。保留最新的私有資料庫與處置紀錄，先復原相符的 Git 歷史。鏡像會拒絕未核准、缺漏、分岔或過期的歷史及已回滾的詞典，並保留先前的 `LATEST`。若詞典落後，先重新建站再同步鏡像。發現未核准提交時請從已核對的乾淨備份恢復，直接刪檔再提交仍會在歷史中留下舊內容。
 
 舊安裝若缺少私有提交紀錄，預設暫停鏡像更新與建立新備份。僅在從獨立來源逐筆核准升級前的完整歷史後，才可為備份及鏡像工作設定 `TEM_REVIEWED_LEGACY_TIP`，值為最後一筆已核准舊提交的完整雜湊。請獨立保管該值，復原後的鏡像工作仍需此設定。不可從待驗證的工作目錄自動取得。此設定只涵蓋最早一段尚無私有紀錄的連續歷史，不能略過新版紀錄之間的缺口。
