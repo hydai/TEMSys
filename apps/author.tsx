@@ -42,6 +42,7 @@ import {
 } from '../packages/shared.ts'
 import { createKit, send, signature, download, decrypt, encrypt, type Kit } from './keys.ts'
 import { CreditPanel, type Quota } from './credit.tsx'
+import { DraftPanel } from './drafts.tsx'
 import { RecipientHistory, useRecipientReceipts } from './recipients.tsx'
 import type { Credit } from '../packages/quota.ts'
 import {
@@ -135,10 +136,17 @@ function Author() {
   }
   // Obtaining a credit alone must not contact the editorial service.
   const writing = !!drafts.new
+  const [importCount, imported] = useState(0)
+  const lastImport = useRef(0)
   useEffect(() => {
+    // Opening a local file must not notify the service, even on a blank tab.
+    if (lastImport.current !== importCount) {
+      lastImport.current = importCount
+      return
+    }
     if (row || writing) refreshTerms().catch(() => {})
     return () => glossary.current?.abort()
-  }, [row, edit, writing])
+  }, [row, edit, writing, importCount])
   // Keep drafts in this tab only. Reading or replying can advance row.version
   // without changing the manuscript revision the local edits were based on.
   const draftKey = row ? row.id + '/' + (edit ?? row.revision.seq) : 'new'
@@ -168,6 +176,30 @@ function Author() {
   const { task, busy, alert, setNotice } = useTask()
   const file = useRef<HTMLInputElement>(null)
   const editor = useRef<import('@uiw/react-codemirror').ReactCodeMirrorRef>(null)
+  const draftPanel = (
+    <DraftPanel
+      key={draftKey + ':' + importCount}
+      draft={row && !edit ? undefined : draft}
+      row={row}
+      edit={edit}
+      busy={busy}
+      task={task}
+      notice={setNotice}
+      restore={(saved, seq) => {
+        const key = row ? row.id + '/' + seq : 'new'
+        if (drafts[key]) {
+          const target = seq ? '以第 ' + seq + ' 版為基礎的草稿' : '未送出的新稿'
+          if (!window.confirm('取代本頁' + target + '的內文、圖片與投稿設定？')) return
+        }
+        saveDrafts((current) => ({ ...current, [key]: editableDraft(saved, row?.revision) }))
+        toggle(seq)
+        imported((count) => count + 1)
+        attested(false)
+        modeSet('撰寫')
+        setNotice('已匯入本機草稿，請重新核對內容與投稿設定。')
+      }}
+    />
+  )
   const update = (value: Partial<Draft>) =>
     saveDrafts((current) => {
       const existing = editableDraft(current[draftKey] ?? blank(), row?.revision)
@@ -410,6 +442,7 @@ function Author() {
               <h2>
                 <ShieldCheck /> 作者操作
               </h2>
+              {draftPanel}
               {row.status === 'ChangesRequested' && (
                 <button
                   className="primary wide"
@@ -631,7 +664,10 @@ function Author() {
           >
             <BookOpen /> 載入範例
           </button>
-          <button onClick={() => download('article.md', draft.markdown)}>
+          <button
+            title="只含 Markdown。若要保留圖片與投稿設定，請使用離線草稿。"
+            onClick={() => download('article.md', draft.markdown)}
+          >
             <Download /> 匯出原文
           </button>
         </div>
@@ -738,7 +774,7 @@ function Author() {
             <div className={mode === '並排' ? 'split' : ''}>
               {mode !== '預覽' && (
                 <CodeMirror
-                  key={draftKey}
+                  key={draftKey + ':' + importCount}
                   ref={editor}
                   editable={!busy}
                   readOnly={busy}
@@ -759,8 +795,9 @@ function Author() {
             </div>
             <div className="count">
               <span>Markdown　·　{Array.from(draft.markdown).length} 字元</span>
-              <span>僅存於本頁，離開前請匯出</span>
+              <span>僅存於本頁，離開前請備份草稿</span>
             </div>
+            {draftPanel}
             <Checks
               draft={draft}
               terms={terms}
