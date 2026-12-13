@@ -4,7 +4,8 @@ import { Store, ensure, conflict, hidden, hour } from './store.ts'
 import { pack, valid, sha, checkRelease } from './proofs.ts'
 import { spend, creditSchema } from './issuer.ts'
 import { renderedText } from './passages.ts'
-import { adaptation, storyboard } from './media.ts'
+import { adaptation, mediaSources, storyboard } from './media.ts'
+import { clipLimit } from './clips.ts'
 import { render } from './render.ts'
 import { simulate, simulationSchema } from './royalty.ts'
 import { advanceRecipient, fixtureAddress, recipientHead } from './recipients.ts'
@@ -84,7 +85,23 @@ function view(r: Row, a: Actor) {
   // Only the submitting author needs the receipt. Never expose the rollback
   // snapshot, which also contains IDs of internal discussions.
   const { correctionThreads, submissionOp, recipientHead, ...visible } = r
-  if (!author(a)) return visible
+  if (!author(a)) {
+    if (
+      a.role === 'editor' &&
+      r.status === 'Published' &&
+      !r.locked &&
+      r.adaptations.some(
+        (j) =>
+          j.clips &&
+          j.state === 'pending' &&
+          j.root === r.revision.root &&
+          r.consent?.root === j.root &&
+          r.consent.permissions.includes(j.kind),
+      )
+    )
+      return { ...visible, mediaSources: mediaSources(r.revision) }
+    return visible
+  }
   return {
     ...visible,
     submissionOp,
@@ -842,6 +859,7 @@ function execute(db: Store, a: Actor, b: Action): object {
     case 'exportMedia': {
       ensure(editor)
       state('Published')
+      ensure(!r.locked, '稿件已停權')
       const kind = z.enum(media).parse(data.kind)
       ensure(
         r.consent?.root === r.revision.root && r.consent.permissions.includes(kind),
@@ -855,24 +873,51 @@ function execute(db: Store, a: Actor, b: Action): object {
           root: r.revision.root,
           state: 'pending',
           version: 1,
-          content: storyboard(r.revision, kind),
+          ...storyboard(r.revision, kind),
         })
       else {
         const t = r.adaptations.find(
           (t) => t.kind === kind && t.id === data.job && t.root === r.revision.root,
         )
+        ensure(t && t.state !== 'cancelled')
+        // Rebuild the reviewed captions on the server, even at export. Never
+        // trust client-supplied text or guess anchors for legacy drafts.
+        const sources = t.clips ? mediaSources(r.revision) : undefined
+        if (t.clips)
+          ensure(
+            storyboard(r.revision, kind, t.clips, sources).content === t.content,
+            '原文片段與草案不符，請重新建立草案',
+            409,
+          )
         if (action === 'exportMedia') {
-          ensure(t?.state === 'approved' && data.rights === true && !r.locked)
+          ensure(t.state === 'approved' && data.rights === true)
           db.record(actorName(a), r.id, 'exportMedia', kind)
-          return adaptation(r.revision, r.article, kind, t.content)
+          return adaptation(r.revision, r.article, kind, t.content, t.clips)
         }
-        ensure(t?.state === 'pending')
+        ensure(t.state === 'pending')
         const version = t.version ?? 1
         ensure(data.jobVersion === version, '草案已變更，請更新並重新核對', 409)
         if (action === 'selectMedia') {
-          const [title, ...lines] = t.content.split('\n')
-          const indices = z.array(z.int().nonnegative().lt(lines.length)).min(1).max(3).parse(data.indices)
-          t.content = [title, ...new Set(indices.map((i) => lines[i]))].join('\n')
+          if (data.clips !== undefined) {
+            ensure(t.clips && data.indices === undefined, '請使用本版草案的原文片段', 422)
+            const clips = z.array(z.string().max(40)).min(1).max(clipLimit(kind)).parse(data.clips)
+            Object.assign(t, storyboard(r.revision, kind, clips, sources))
+          } else {
+            const [title, ...lines] = t.content.split('\n')
+            const indices = z.array(z.int().nonnegative().lt(lines.length)).min(1).max(3).parse(data.indices)
+            const current = t.clips
+            if (current)
+              Object.assign(
+                t,
+                storyboard(
+                  r.revision,
+                  kind,
+                  indices.map((i) => current[i]),
+                  sources,
+                ),
+              )
+            else t.content = [title, ...new Set(indices.map((i) => lines[i]))].join('\n')
+          }
           t.version = version + 1
         } else {
           ensure(data.rights === true)

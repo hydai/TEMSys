@@ -145,6 +145,8 @@ export type Row = {
     root: string
     state: 'pending' | 'approved' | 'cancelled'
     content: string
+    // Pre-storyboard jobs only stored their approved text.
+    clips?: string[]
   }[]
 }
 export type Staff = { name: string; role: Role; active: boolean }

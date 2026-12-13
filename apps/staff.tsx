@@ -24,6 +24,7 @@ import {
 import { selectSources } from '../packages/selector.ts'
 import { download } from './keys.ts'
 import { staffReceipt } from './receipts.ts'
+import { Storyboard, type DeskPaper } from './storyboard.tsx'
 import {
   AccessRevoked,
   SessionExpired,
@@ -203,9 +204,11 @@ function Decisions({
   r,
   run,
   result,
+  busy,
 }: {
   db: Dashboard
-  r: Row
+  r: DeskPaper
+  busy: boolean
   run: Run
   result: SimulationResult | null
 }) {
@@ -218,6 +221,8 @@ function Decisions({
   const levels = level.split(',').filter(Boolean).map(Number)
   const s = r.status
   const editor = db.staff.role === 'editor'
+  const reader =
+    'http://' + location.hostname + ':' + (Number(location.port) + 1) + '/read/' + r.article + '/'
   const open = r.threads.filter((t) => t.required && t.state !== 'resolved')
   const eligible = eligibility(r.revision) === '可模擬評級'
   const canAssign = ['Submitted', 'Delayed', 'Revised', 'InReview', 'ChangesRequested'].includes(s)
@@ -331,13 +336,7 @@ function Decisions({
       {s === 'Scheduled' && <p>排定 {date(r.scheduled)} 出刊</p>}
       {s === 'Published' && (
         <>
-          <a
-            href={
-              'http://' + location.hostname + ':' + (Number(location.port) + 1) + '/read/' + r.article + '/'
-            }
-            target="_blank"
-            rel="noreferrer"
-          >
+          <a href={reader} target="_blank" rel="noreferrer">
             查看出刊頁 ↗
           </a>
           {editor && eligible && !r.royaltyTitle && <p>稿費標題待核對，暫停模擬領款。</p>}
@@ -377,57 +376,20 @@ function Decisions({
           {editor && (
             <details>
               <summary>官方內容工作</summary>
-              <small>僅供已授權的本機草案</small>
-              {!r.consent?.permissions.length && <p>作者未開放官方改作</p>}
-              {r.consent?.permissions.map((kind) => (
-                <button key={kind} onClick={() => run('adapt', { kind })}>
-                  建立{kind}草案
-                </button>
-              ))}
-              {r.adaptations
-                .filter((j) => j.root === r.revision.root)
-                .map((j) => (
-                  <div key={j.id}>
-                    <p>
-                      {j.kind} · {j.state}
-                    </p>
-                    <pre>{j.content}</pre>
-                    {j.state === 'pending' && (
-                      <button
-                        onClick={() =>
-                          run('selectMedia', { kind: j.kind, job: j.id, jobVersion: j.version ?? 1 })
-                        }
-                      >
-                        使用裝置端 AI 選段
-                      </button>
-                    )}
-                    {j.state === 'pending' && (
-                      <button
-                        onClick={() =>
-                          window.confirm('已取得所有素材的對應權利？') &&
-                          run('approveMedia', {
-                            kind: j.kind,
-                            job: j.id,
-                            jobVersion: j.version ?? 1,
-                            rights: true,
-                          })
-                        }
-                      >
-                        核准本機草案
-                      </button>
-                    )}
-                    {j.state === 'approved' && (
-                      <button
-                        onClick={() =>
-                          window.confirm('再次核對本版素材權利後匯出？') &&
-                          run('exportMedia', { kind: j.kind, job: j.id, rights: true })
-                        }
-                      >
-                        匯出本機作品
-                      </button>
-                    )}
-                  </div>
+              <fieldset className="draft-fields" disabled={busy || r.locked}>
+                <small>{r.locked ? '稿件已停權' : '僅供已授權的本機草案'}</small>
+                {!r.consent?.permissions.length && <p>作者未開放官方改作</p>}
+                {r.consent?.permissions.map((kind) => (
+                  <button key={kind} onClick={() => run('adapt', { kind })}>
+                    建立{kind}草案
+                  </button>
                 ))}
+                {r.adaptations
+                  .filter((j) => j.root === r.revision.root)
+                  .map((job) => (
+                    <Storyboard key={job.id} job={job} paper={r} run={run} reader={reader} />
+                  ))}
+              </fieldset>
             </details>
           )}
         </>
@@ -457,7 +419,7 @@ function Decisions({
 
 function Desk() {
   const [db, setDb] = useState<Dashboard | null>(null),
-    [row, load] = useState<Row | null>(null)
+    [row, load] = useState<DeskPaper | null>(null)
   const [name, user] = useState(''),
     [password, pw] = useState(''),
     [query, search] = useState(''),
@@ -525,7 +487,7 @@ function Desk() {
         forgetPaper(current.id)
         throw new AccessRevoked('無法再讀取這篇稿件')
       }
-      const paper = await message<Row>(readCommand(current), t)
+      const paper = await message<DeskPaper>(readCommand(current), t)
       if (paper.id !== current.id || !paper.revision || !Array.isArray(paper.threads))
         throw Error('伺服器回應異常')
       load(paper)
@@ -572,7 +534,7 @@ function Desk() {
       const { row: target, ...data } = payload
       const generate = async (): Promise<Record<string, unknown>> => {
         if (action === 'delay') return { followUp: Date.now() + 72 * 3600_000 }
-        if (action !== 'selectMedia') return {}
+        if (action !== 'selectMedia' || data.clips !== undefined) return {}
         const job = row?.adaptations.find((j) => j.id === data.job && j.state === 'pending')
         if (!job) throw Error('請重新確認草案')
         const lines = job.content.split('\n')
@@ -754,6 +716,7 @@ function Desk() {
             <Decisions
               key={row.version}
               db={db}
+              busy={busy}
               r={row}
               run={run}
               result={
