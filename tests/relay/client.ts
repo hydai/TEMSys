@@ -2,6 +2,7 @@ import { extname } from 'node:path'
 import { createServer, type IncomingMessage } from 'node:http'
 import { request } from 'node:https'
 import type { verifyAuthorRelease } from '../../packages/author-release.ts'
+import { padJson, requestLimit, responseLimit, unpadResponse } from './padding.ts'
 
 type Endpoint = { port: number; cert: string }
 type Trust = { issuer: Endpoint; editorial: Endpoint }
@@ -26,7 +27,7 @@ async function bounded(stream: IncomingMessage, limit: number) {
 
 // A fresh TLS connection per operation. The endpoint, trust anchor, method,
 // and path come from the fixture, never from a browser-provided destination.
-export function exchange(target: Endpoint, path: string, body?: Buffer, timeout = 10000) {
+export function exchange(target: Endpoint, path: string, body?: Uint8Array, timeout = 10000) {
   return new Promise<{ status: number; bytes: Buffer }>((resolve, reject) => {
     const req = request(
       {
@@ -55,7 +56,7 @@ export function exchange(target: Endpoint, path: string, body?: Buffer, timeout 
           reject(Error('轉送回應不符'))
           return
         }
-        bounded(response, 40_000_000).then((bytes) => resolve({ status, bytes }), reject)
+        bounded(response, responseLimit).then((bytes) => resolve({ status, bytes }), reject)
       },
     )
     req.on('error', reject)
@@ -63,7 +64,11 @@ export function exchange(target: Endpoint, path: string, body?: Buffer, timeout 
   })
 }
 
-export function launcher({ files, publicKey }: ReturnType<typeof verifyAuthorRelease>, trust: Trust) {
+export function launcher(
+  { files, publicKey }: ReturnType<typeof verifyAuthorRelease>,
+  trust: Trust,
+  mode: 'baseline' | 'padded',
+) {
   const issuer = JSON.stringify(publicKey)
   const server = createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store')
@@ -113,10 +118,12 @@ export function launcher({ files, publicKey }: ReturnType<typeof verifyAuthorRel
         res.writeHead(404).end('{}')
         return
       }
-      const body = post ? await bounded(req, 20_000_000) : undefined
-      const result = await exchange(issue ? trust.issuer : trust.editorial, path, body)
+      const body = post ? await bounded(req, requestLimit) : undefined
+      const wire = body && mode === 'padded' ? padJson(body, requestLimit) : body
+      const result = await exchange(issue ? trust.issuer : trust.editorial, path, wire)
       // Only JSON and the status may cross back. No cookies or redirects.
-      res.writeHead(result.status).end(result.bytes)
+      const bytes = mode === 'padded' ? unpadResponse(result.bytes) : result.bytes
+      res.writeHead(result.status).end(bytes)
     } catch {
       res.writeHead(503, { 'Content-Type': 'application/json' }).end('{"error":"轉送中斷"}')
     }
