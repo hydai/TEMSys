@@ -26,7 +26,8 @@
 | [shared.ts](../packages/shared.ts)、[editorial.ts](../packages/editorial.ts)、[store.ts](../packages/store.ts) | Zod 契約、狀態及授權檢查、SQLite WAL 交易及 outbox |
 | [render.ts](../packages/render.ts)、[passages.ts](../packages/passages.ts)、[lint.ts](../tools/lint.ts) | 預覽與出刊共用解析器、渲染文字定位、詞彙和離線連結檢查 |
 | [proofs.ts](../packages/proofs.ts)、[archive.ts](../packages/archive.ts)、[publisher.ts](../packages/publisher.ts) | 版本摘要與簽章、內容核對、Git 發行與鏡像、提醒及重試 |
-| [reader.ts](../apps/reader.ts)、[search.js](../apps/search.js)、[topics.ts](../packages/topics.ts)、[selector.ts](../packages/selector.ts)、[media.ts](../packages/media.ts) | 離線重建、題材比對、全文與問答引用、選用本機模型及改作草案 |
+| [reader.ts](../apps/reader.ts)、[search.js](../apps/search.js)、[topics.ts](../packages/topics.ts)、[selector.ts](../packages/selector.ts) | 離線重建、題材比對、全文與問答引用、選用本機模型 |
+| [storyboard.tsx](../apps/storyboard.tsx)、[clips.ts](../packages/clips.ts)、[media.ts](../packages/media.ts)、[presentation.ts](../packages/presentation.ts) | 官方改作選段、伺服器重建字幕與出處、離線字卡播放器 |
 | [royalty.ts](../packages/royalty.ts)、[membership.ts](../tools/membership.ts) | 合成 v2 事件回放與隔離的 Semaphore 資格及評級實驗 |
 | [qualification.ts](../tools/qualification.ts)、[qualification-sample.ts](../tools/qualification-sample.ts) | 本機合成群組、單次挑戰、驗證器與三篇合成出版樣稿。沒有授予網站角色或新增後台資料表 |
 | [build.ts](../tools/build.ts)、[manage.ts](../tools/manage.ts)、[recovery.ts](../packages/recovery.ts) | esbuild、初始設定、CLI、備份及復原 |
@@ -290,9 +291,28 @@ A 是未發表、含圖片、兩處重複選文、程式碼和數學式的新稿
 - [搜尋介面](../apps/search.js)以文字節點與 `mark` 建立摘要，查詢不寫入網址。線上讀取和模型回傳都受查詢序號約束。除了核對各篇的文章 ID、版次和 root，也比對公開詞典，避免只改詞典時沿用舊候選。
 - 官方媒體工作獨立審核。編輯取消選段時，`AbortController` 讓可用性檢查、工作階段建立或推論中的等待立即結束。選段器釋放已建立或稍後才建立的工作階段，取消後不送出 `selectMedia`。`selectMedia` 和 `approveMedia` 須攜帶畫面中草案的 `jobVersion`，每次改選都遞增版本。舊分頁送出時回傳 409，須重新核對。
 
+### 官方改作的選段與匯出
+
+1. `mediaSources` 使用和閱讀站相同的 `passages(render(...).html)` 取文字及段落錨點。每段在「。」「！」「？」後切句，長句按每 86 個 Unicode 碼點分片，去掉片段兩端空白，保留尾段。`passage-8/2` 表示第八段的第二個片段。這些編號的適用範圍限於工作綁定的出版 root。
+2. `adapt` 為新版工作保存有序 `clips` 與伺服器產生的 `content`。完整候選清單僅在責任編輯讀取有授權、未停權且有待核准新草案的刊出版時即時計算。編輯室在本機篩選，每頁列四段。資料庫仍用原有稿件 JSON。缺少 `clips` 的舊工作沿用當時保存的文字及原有縮選方式，不能混用新版位置。
+3. 手動 `selectMedia` 送出有序 `clips`，模型縮選則送出目前草案中從零開始的 `indices`，不可同時提供兩者。模型只接收篇名和已選文字。伺服器核對位置、順序、數量、重複與工作版號，依當版原文重建文字。選段只改工作版號。寫入回執遺失時，以相同編排重試會沿用原操作 ID。
+4. `approveMedia` 和 `exportMedia` 均在交易內檢查責任編輯、出刊狀態、逐稿停權、同意種類與出版 root。新草案依順序重建後須與所存文字相符，否則拒絕操作。已核准工作的文字只能讀取。匯出作品包含公開文章 ID、版次與來源資訊，沒有私有稿號、工作 ID、模型推論或金鑰。HTML 的腳本與樣式是固定資產，稿件資料只放進經跳脫的文字節點或受限的語言欄位。
+
+字卡播放器以一個計時器每六秒換頁，切至背景、手動翻頁或切換逐字稿時停止。偏好減少動態效果或未執行腳本時，全部文字預設可見。匯出不需連線，授權連結僅供讀者主動開啟。原文路徑可配合同版閱讀站使用。
+
 **T17**　執行 [七項題材測試](../tests/topics.test.ts)，涵蓋兩千個重複段落、詞典別名及跨語譯名、縮寫邊界、技術識別字、無內文依據、長段落及同分順序。依[本機手冊](local.md#比對已刊題材)執行瀏覽器演練。`compareTopics` 在 390 像素寬度驗證三篇合成稿的排序與版次、標記文字、跨篇引文、查詢不外傳、模型等待期間的詞典回滾及無命中時不呼叫模型。另以離線包直接點選搜尋結果，核對網址錨點與實際原文。
 
 中英混合問題能回到對應段落。搜尋以 `AbortController` 通知選文器取消。模擬延遲建立及不回應的模型，確認改查詢後每個舊工作階段只釋放一次，無須等待推論完成。核對未完成的提問和進度提示已消失。延後「清除問答」觸發的索引回應，確認已完成的問答立即清空，下一次模型輸入沒有前一題，遲到的回應也不會清掉新答案。模型回應後，先前完成的引用仍在，已取消的結果不再出現。未出刊、已撤稿及無權資料不可引用。無來源時不編造答案。編輯在模型無回應時取消選段，應可更新、返回清單或登出。讓模型稍後回應，核對沒有送出寫入請求，草案保持不變。產製後撤回官方同意應阻止發行。
+
+在專案根目錄執行 `npm run build`，然後執行以下指令。
+
+```sh
+node --test tests/media.test.ts
+node --test --test-name-pattern='storyboard|legacy media drafts|author ending a correction' tests/workflow.test.ts
+npm run e2e
+```
+
+[改作測試](../tests/media.test.ts)覆蓋四種媒體、重複句、長句尾段、空白內文、文字跳脫與私人欄位。[工作流測試](../tests/workflow.test.ts)核對角色、停權、舊分頁、同意撤回、字幕不符及舊草案相容性。[瀏覽器測試](../tests/browser.ts)從後段加入內容、重試遺失回執、移動順序並實際開啟指定版次，接著用模擬裝置模型縮選。下載後在斷網手機尺寸核對引文、計時、暫停、重播、逐字稿、減少動態效果和停用腳本的顯示。實際模型選文與語音品質仍需另行評估。
 
 ## I18 舊文遷移
 
@@ -309,5 +329,5 @@ A 是未發表、含圖片、兩處重複選文、程式碼和數學式的新稿
 | T10 至 T12 | macOS 和 Linux 重算 [S10 向量](publication.md#可重算的最小例子)、中斷補登、未授權檔案、Git Bundle 獨立建站、版本更正、撤稿及重試 | 跨管理域同步、清理外部快取與歷史副本 |
 | T13 | [合成事件回放](royalty.md)、[兩條登記路徑的關聯實驗](royalty.md#登記與改址實驗)、評級、改址、撤銷、重組、領取狀態 | 真實 ZK Email、代理合約、代幣與款項 |
 | T14 | [本機演練](local.md)與兩服務 Compose。新目錄及斷網容器復原，分端核對簽發、花費、接續審稿與出版鏡像，[雙稿交接及重建](#雙稿交接驗證) | 異地故障、正式網域、維運目標及定時備份策略 |
-| T15 至 T17 | 作者與出版者 Ed25519、單版離線驗證、參照目錄核對、批次 Merkle、發表金鑰挑戰、四人 Semaphore 群組及重送實驗、跨篇題材比對、問答引用與本機動畫匯出 | 鏈上存證、隱藏文章的屬性證明、外部身分發行、真實模型品質與媒體散布 |
+| T15 至 T17 | 作者與出版者 Ed25519、單版離線驗證、參照目錄核對、批次 Merkle、發表金鑰挑戰、四人 Semaphore 群組及重送實驗、跨篇題材比對、問答引用與官方改作逐段出處、授權及離線字卡播放 | 鏈上存證、隱藏文章的屬性證明、外部身分發行、真實模型品質與媒體散布 |
 | T18 | 保留[歷史內容規格](extensions.md#s18-舊文遷移) | D01 另案，未讀取、匯入或重發舊稿 |
