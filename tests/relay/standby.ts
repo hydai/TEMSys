@@ -2,11 +2,14 @@ import assert from 'node:assert/strict'
 import type { TestContext } from 'node:test'
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
+import { unzipSync } from 'fflate'
 import { staffAction } from '../../packages/editorial.ts'
 import { verifyIsolatedStore } from '../../packages/issuer.ts'
 import { git, here, work } from '../../packages/publisher.ts'
 import { finishCredit, prepareCredit, type Pending } from '../../packages/quota.ts'
 import { recover, recoverIssuer, resume, resumeIssuer } from '../../packages/recovery.ts'
+import { advanceRecipient, checkReceipt } from '../../packages/recipients.ts'
+import { reconcileRegistration, simulationEvents } from '../../packages/royalty.ts'
 import { blank, randomID, type Row } from '../../packages/shared.ts'
 import { Store } from '../../packages/store.ts'
 import { fixture, scratch } from './fixture.ts'
@@ -63,7 +66,14 @@ export async function rehearse(
         readFileSync(join(editorPath, 'mirror', 'LATEST'), 'utf8'),
         git(here(editor), 'rev-parse', 'HEAD'),
       )
-      assert.ok(existsSync(join(editorPath, 'site', 'offline.zip')))
+      for (const name of ['source.zip', 'offline.zip']) {
+        const files = unzipSync(readFileSync(join(editorPath, 'site', name)))
+        for (const data of Object.values(files)) {
+          const bytes = Buffer.from(data)
+          for (const marker of [...material.addresses, material.receipt.digest, material.receipt.previous!])
+            assert.ok(!bytes.includes(marker), 'private recipient evidence in public archive')
+        }
+      }
     } finally {
       issuer.close()
       editor.close()
@@ -106,6 +116,21 @@ export async function rehearse(
     assert.equal((await send(published, 'read', {}, 0, inReview.id)).status, 404)
     const release = await read(published)
     assert.equal(release.status, 'Published')
+    const { receipt, addresses } = material
+    assert.deepEqual(checkReceipt(release, receipt), receipt)
+    assert.equal(checkReceipt(await read(inReview), receipt), undefined)
+    const { article, royaltyTitle: title } = release
+    assert.ok(title)
+    const compare = (history: string[]) =>
+      reconcileRegistration(simulationEvents(title, 'admin', [20, 80], true, history), new Map([[1, 'x']]), {
+        article,
+        title,
+        route: 'admin',
+        receipt,
+      })
+    assert.equal(compare(addresses).status, '模擬已領')
+    assert.throws(() => compare([addresses[0]]), /核對檔/)
+    assert.throws(() => compare([addresses[0], 'wallet:' + randomID(), addresses[0]]), /核對檔/)
     const editorToken = db.login('editor', material.password)
     const payment = staffAction(db, editorToken, {
       id: published.id,
@@ -115,6 +140,18 @@ export async function rehearse(
       data: { route: 'admin', levels: [20, 80], claim: true },
     }) as { units: string }
     assert.equal(payment.units, '50000000')
+    const address = 'wallet:' + randomID()
+    const change = await send(
+      published,
+      'recipient',
+      { address, previous: release.fixtureRecipient },
+      release.version,
+    )
+    assert.equal(change.status, 200)
+    const updated = await read(published)
+    const fresh = advanceRecipient(article, title, address, receipt)
+    assert.deepEqual(checkReceipt(updated, fresh), fresh)
+    assert.equal(checkReceipt(updated, receipt), undefined)
     const revision = await read(inReview)
     assert.equal(revision.status, 'ChangesRequested')
     assert.equal(revision.threads[0].state, 'open')

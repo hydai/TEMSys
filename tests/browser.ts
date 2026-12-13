@@ -479,12 +479,12 @@ try {
   await click(editor, '要求修訂')
   await visible(editor, '待修訂')
   await author.reload()
-  async function recover(page: Page, path = backup) {
+  async function recover(page: Page, path = backup, status = '待修訂') {
     await click(page, '取回稿件')
     await page.getByLabel('復原檔').setInputFiles(path)
     await page.getByLabel('復原密碼').fill(password)
     await click(page, '取回稿件與回覆')
-    await visible(page, '待修訂')
+    await visible(page, status)
   }
   await recover(author)
   const second = await newPage(0)
@@ -730,8 +730,58 @@ try {
   await simulation.waitFor()
   const recipient = author.locator('.digest').filter({ hasText: /^wallet:/ })
   const firstAddress = await recipient.innerText()
+  async function saveReceipt(count: number) {
+    await visible(author, '已核對 ' + count + ' 次地址確認。請另存最新核對檔，勿公開分享。')
+    const saved = author.waitForEvent('download')
+    await click(author, '下載改址核對檔')
+    const path = join(tmp, 'receipt-' + count + '.json')
+    await (await saved).saveAs(path)
+    const receipt = JSON.parse(readFileSync(path, 'utf8'))
+    assert.deepEqual(Object.keys(receipt).sort(), ['count', 'digest', 'format', 'previous'])
+    assert.equal(receipt.count, count)
+    assert.match(receipt.digest, /^[a-f0-9]{64}$/)
+    return { path, receipt }
+  }
+  const initialReceipt = await saveReceipt(1)
+  const retryAddress = loseReply(author, 'recipient')
+  await click(author, '更換合成地址')
+  await visible(author, retryText)
   await click(author, '更換合成地址')
   await author.getByText(firstAddress, { exact: true }).waitFor({ state: 'detached' })
+  assert.equal(retryAddress.commands.length, 2)
+  assert.deepEqual(retryAddress.commands[0], retryAddress.commands[1])
+  const latest = await saveReceipt(2)
+  assert.equal(latest.receipt.previous, initialReceipt.receipt.digest)
+  await author.reload()
+  await recover(author, backup, '已出刊')
+  const checkFile = author.getByLabel('載入改址核對檔')
+  await checkFile.waitFor()
+  await author.getByText('核對檔只在本機讀取。若未載入就繼續改址，本頁無法延續先前的核對紀錄。').waitFor()
+  assert.equal(await button(author, '下載改址核對檔').count(), 0)
+  const sentFiles: string[] = []
+  const observeReceipt = (request: import('playwright').Request) => {
+    if (request.method() === 'POST') sentFiles.push(request.postData() ?? '')
+  }
+  author.on('request', observeReceipt)
+  await checkFile.setInputFiles(initialReceipt.path)
+  await visible(author, '核對失敗，請檢查檔案、稿件與最新進度。')
+  await checkFile.setInputFiles(latest.path)
+  await visible(author, '下載改址核對檔')
+  assert.equal(sentFiles.length, 0)
+  // This time, obtain confirmation by reading progress instead of retrying.
+  const lostChange = loseReply(author, 'recipient')
+  await click(author, '更換合成地址')
+  await visible(author, retryText)
+  await click(author, '更新進度')
+  const thirdReceipt = await saveReceipt(3)
+  assert.equal(lostChange.commands.length, 1)
+  assert.equal(thirdReceipt.receipt.previous, latest.receipt.digest)
+  author.off('request', observeReceipt)
+  assert.ok(
+    sentFiles.every(
+      (body) => !body.includes(latest.receipt.digest) && !body.includes('tem-local-recipient-'),
+    ),
+  )
   await click(editor, '更新')
   await editor.getByText(await recipient.innerText(), { exact: true }).waitFor({ state: 'attached' })
   assert.equal(await simulation.count(), 0)

@@ -9,6 +9,7 @@ import { keypair, sha, signed } from '../../packages/proofs.ts'
 import { buildSite, work } from '../../packages/publisher.ts'
 import { finishCredit, prepareCredit } from '../../packages/quota.ts'
 import { snapshot, snapshotIssuer } from '../../packages/recovery.ts'
+import { advanceRecipient } from '../../packages/recipients.ts'
 import { authorization, blank, canonical, policy, randomID, type Action } from '../../packages/shared.ts'
 import { secret, Store } from '../../packages/store.ts'
 import { pin, scratch } from './fixture.ts'
@@ -77,7 +78,19 @@ export async function capture(out: string) {
     act(published, 'schedule', { when: 0 }, session)
     work(db)
     assert.equal(db.getPaper(published.id)?.row.status, 'Published')
-    act(published, 'recipient', { address: 'wallet:' + randomID(), previous: null })
+    // The test author and the synthetic event source keep separate records.
+    // The author retains only a rolling digest, outside both backups.
+    const { article, royaltyTitle } = db.getPaper(published.id)!.row
+    const first = 'wallet:' + randomID()
+    const next = 'wallet:' + randomID()
+    let receipt
+    const addresses: string[] = []
+    for (const address of [first, next, first]) {
+      act(published, 'recipient', { address, previous: addresses.at(-1) ?? null })
+      receipt = advanceRecipient(article, royaltyTitle!, address, receipt)
+      addresses.push(address)
+    }
+    assert.ok(receipt)
     act(inReview, 'submit', { invite: credits[1], draft: { ...draft, title: '待修訂合成稿' } })
     act(inReview, 'assign', { reviewers: ['reviewer'] }, session)
     act(
@@ -102,6 +115,8 @@ export async function capture(out: string) {
       password,
       challenge,
       published,
+      receipt,
+      addresses,
       inReview,
       spent: credits,
       pending: pending[2],
