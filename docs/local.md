@@ -147,6 +147,14 @@ npm run lab:relay
 
 `npm run lint:article -- sample.md` 在本機檢查純文字稿。另可依序給定 `glossary.json` 和狀態檔，例如 `{"https://example.org/removed":404}`。失效連結會令指令失敗，未核對的外部網址只標示未驗證，不會發出請求。正式 CI 請勿把匿名稿件上傳到外部工作環境。
 
+### 重跑稿費登記實驗
+
+安裝開發相依套件後執行 `npm run lab:royalty`。四項測試都包含在 `npm test`。單獨重跑無須建置、開啟瀏覽器、啟動服務或提供任何信箱、金鑰與錢包。
+
+查看十組情境的三欄結果。第一欄檢查稿費事件能否連到已知身分，第二欄加入寄件方及指定的其他觀察紀錄，第三欄檢查合併後是否連到另一篇稿件。預期各有 1、6、2 組為真，逐列比對[登記與改址實驗](royalty.md#登記與改址實驗)。每組都應能連到本篇的歷次收款地址，且無法連到對照稿。測試只輸出情境名稱與判讀結果。
+
+若要連同逐稿簽章和出刊流程核對，先執行 `npm run build`，再執行 `node --test --test-name-pattern='two blind credits' tests/workflow.test.ts`。編輯端操作可用 `npm run e2e` 重跑。請保留合成資料限制。測試成功僅代表結果符合預期，包含成功重現身分關聯的案例。
+
 ### 重跑轉送實驗
 
 使用 macOS 或 Linux，需能執行 `openssl`、開啟本機回環連線與 Unix socket。先依上節備妥瀏覽器。從專案根目錄執行，無須啟動 demo、容器或建立實際帳號。
