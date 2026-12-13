@@ -47,7 +47,14 @@ import {
 } from '../packages/publisher.ts'
 import { recover, snapshot, resume, purge } from '../packages/recovery.ts'
 import { inspect, list, trustMessage, authorHash, readerDigest } from '../packages/archive.ts'
-import { simulate, royaltyTitle, replay, type Event } from '../packages/royalty.ts'
+import {
+  reconcileRegistration,
+  simulate,
+  simulationEvents,
+  royaltyTitle,
+  replay,
+  type Event,
+} from '../packages/royalty.ts'
 
 delete process.env.TEM_MIRROR
 delete process.env.TEM_REVIEWED_LEGACY_TIP
@@ -850,8 +857,23 @@ test('two blind credits, scheduled publication, independent prior work, and sepa
   const address = 'wallet:' + randomID()
   run(author, 'recipient', { address, previous: null })
   assert.throws(() => run('editor', 'recipient', { address: 'wallet:' + randomID(), previous: address }))
-  run(author, 'recipient', { address: 'wallet:' + randomID(), previous: address })
-  assert.equal((run('editor', 'simulation', simulation) as { units: string }).units, '40000000')
+  const replacement = 'wallet:' + randomID()
+  run(author, 'recipient', { address: replacement, previous: address })
+  const published = row()
+  assert.equal(published.fixtureRecipient, replacement)
+  const title = published.royaltyTitle!
+  const approval = { title, route: 'admin', recipients: [address, replacement] } as const
+  const blocks = new Map([[1, 'x']])
+  const history = (to: string) => simulationEvents(title, 'admin', simulation.levels, true, [address, to])
+  const verified = reconcileRegistration(history(replacement), blocks, approval)
+  assert.equal(verified.units, '40000000')
+  const substituted = history('wallet:' + randomID())
+  assert.equal(replay(substituted, blocks)[0].units, verified.units)
+  assert.throws(() => reconcileRegistration(substituted, blocks, approval), /未經確認/)
+  const request = action('simulation', simulation)
+  const receipt = staffAction(db, users.editor, request)
+  assert.ok(staffReceipt(request, receipt, published))
+  assert.deepEqual(receipt, { ...verified, paperVersion: published.version, ok: true, id, op: request.op })
   assert.equal(
     (run('editor', 'simulation', { ...simulation, route: 'mail', claim: false }) as { status: string })
       .status,

@@ -6,7 +6,7 @@ import { spend, creditSchema } from './issuer.ts'
 import { renderedText } from './passages.ts'
 import { adaptation, storyboard } from './media.ts'
 import { render } from './render.ts'
-import { simulate } from './royalty.ts'
+import { simulate, simulationSchema } from './royalty.ts'
 import {
   actionSchema,
   authorization,
@@ -802,18 +802,12 @@ function execute(db: Store, a: Actor, b: Action): object {
       state('Published')
       ensure(eligibility(r.revision) === '可模擬評級' && r.royaltyTitle, '無模擬領款資格', 409)
       ensure(!db.royaltyTitleTaken(r.id, r.royaltyTitle), '稿費標題待核對', 409)
-      const v = z
-        .strictObject({
-          levels: z.array(z.union([z.literal(20), z.literal(40), z.literal(60), z.literal(80)])).max(10),
-          route: z.enum(['mail', 'admin']),
-          claim: z.boolean(),
-        })
-        .parse(data)
+      const v = simulationSchema.parse(data)
       ensure(!v.claim || v.levels.length >= 2, '評級不足', 422)
       ensure(r.fixtureRecipient, '作者尚未確認本篇合成地址', 409)
       const result = simulate(r.royaltyTitle, v.route, v.levels, v.claim, r.fixtureRecipient)
       db.record(actorName(a), r.id, 'simulate', result.status)
-      return result
+      return { ...result, paperVersion: r.version }
     }
     case 'revokeMedia': {
       ensure(author(a))

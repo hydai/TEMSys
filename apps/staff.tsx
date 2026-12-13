@@ -190,13 +190,32 @@ function Admin({ db, run, invite, busy }: { db: Dashboard; run: Run; invite: str
     </div>
   )
 }
-function Decisions({ db, r, run, result }: { db: Dashboard; r: Row; run: Run; result: string }) {
+type SimulationResult = {
+  id: string
+  version: number
+  recipient: string
+  route: 'mail' | 'admin'
+  levels: string
+  text: string
+}
+function Decisions({
+  db,
+  r,
+  run,
+  result,
+}: {
+  db: Dashboard
+  r: Row
+  run: Run
+  result: SimulationResult | null
+}) {
   const [reviewers, assign] = useState(r.reviewers),
     [when, schedule] = useState(''),
     [reason, note] = useState(''),
     [statement, setStatement] = useState('')
   const [level, vote] = useState('20,80'),
     [route, setRoute] = useState('mail')
+  const levels = level.split(',').filter(Boolean).map(Number)
   const s = r.status
   const editor = db.staff.role === 'editor'
   const open = r.threads.filter((t) => t.required && t.state !== 'resolved')
@@ -326,6 +345,8 @@ function Decisions({ db, r, run, result }: { db: Dashboard; r: Row; run: Run; re
             <details>
               <summary>模擬稿費 v2</summary>
               <small>離線假資料 · 正式領款暫緩</small>
+              <p>公開登記會連結稿費標題與收款地址，改址後仍可看見舊址。</p>
+              <p>{r.royaltyTitle}</p>
               <p className="digest">{r.fixtureRecipient ?? '等待作者確認合成地址'}</p>
               <Field label="登記方式">
                 <select value={route} onChange={(e) => setRoute(e.target.value)}>
@@ -333,20 +354,24 @@ function Decisions({ db, r, run, result }: { db: Dashboard; r: Row; run: Run; re
                   <option value="admin">管理員</option>
                 </select>
               </Field>
+              <p>
+                {route === 'mail'
+                  ? '寄件方可見標題與收件信箱，使用常用信箱可能暴露身分。'
+                  : '管理員登記不需要信箱，須逐次核對作者確認的地址。'}
+              </p>
               <Field label="評級（逗號分隔）">
                 <input value={level} onChange={(e) => vote(e.target.value)} />
               </Field>
               {[false, true].map((claim) => (
-                <button
-                  key={String(claim)}
-                  onClick={() =>
-                    run('simulation', { levels: level.split(',').filter(Boolean).map(Number), route, claim })
-                  }
-                >
+                <button key={String(claim)} onClick={() => run('simulation', { levels, route, claim })}>
                   {claim ? '模擬領取' : '計算評級'}
                 </button>
               ))}
-              <p>{result}</p>
+              {result?.route === route && result.levels === JSON.stringify(levels) && (
+                <p>
+                  {route === 'mail' ? '合成憑證' : '管理員'} · {result.text}
+                </p>
+              )}
             </details>
           )}
           {editor && (
@@ -436,7 +461,7 @@ function Desk() {
   const [name, user] = useState(''),
     [password, pw] = useState(''),
     [query, search] = useState(''),
-    [result, show] = useState<{ id: string; version: number; recipient: string; text: string } | null>(null),
+    [result, show] = useState<SimulationResult | null>(null),
     [invite, setInvite] = useState(''),
     [status, filter] = useState('')
   const [token, auth] = useState(() => sessionStorage.getItem('tem.staff') ?? '')
@@ -543,6 +568,7 @@ function Desk() {
     task(async () => {
       if (!db) return
       if (action === 'invite') setInvite('')
+      if (action === 'simulation') show(null)
       const { row: target, ...data } = payload
       const generate = async (): Promise<Record<string, unknown>> => {
         if (action === 'delay') return { followUp: Date.now() + 72 * 3600_000 }
@@ -588,6 +614,8 @@ function Desk() {
           id: row.id,
           version: row.version,
           recipient: row.fixtureRecipient,
+          route: info.route,
+          levels: JSON.stringify(data.levels),
           text: info.status + ' · ' + info.count + ' 票 · ' + info.units + ' 最小單位',
         })
       else setNotice('已更新')
@@ -732,8 +760,8 @@ function Desk() {
                 result?.id === row.id &&
                 result.version === row.version &&
                 result.recipient === row.fixtureRecipient
-                  ? result.text
-                  : ''
+                  ? result
+                  : null
               }
             />
           }

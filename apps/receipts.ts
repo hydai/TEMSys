@@ -1,5 +1,6 @@
 import { z } from 'zod'
-import { id, keySchema, statuses, type Action, type Row } from '../packages/shared.ts'
+import { canonical, id, keySchema, statuses, type Action, type Row } from '../packages/shared.ts'
+import { simulate, simulationSchema } from '../packages/royalty.ts'
 
 const accepted = z.strictObject({ ok: z.literal(true), id, op: id })
 const duplicate = accepted.extend({ duplicate: z.literal(true) })
@@ -7,6 +8,8 @@ const invitation = accepted.extend({ invite: keySchema })
 const updated = accepted.extend({ version: z.int().positive(), status: z.enum(Object.values(statuses)) })
 const exported = accepted.extend({ filename: z.string(), content: z.string().min(1) })
 const simulation = accepted.extend({
+  paperVersion: z.int().positive(),
+  route: simulationSchema.shape.route,
   mode: z.literal('simulation'),
   network: z.literal('local'),
   contract: z.literal('fixture-v2'),
@@ -41,14 +44,21 @@ export function staffReceipt(request: Action, value: unknown, row: Row | null) {
   }
   if (action === 'simulation') {
     const result = simulation.safeParse(value).data
+    const input = simulationSchema.safeParse(data).data
     if (
-      result &&
-      result.title === row?.royaltyTitle &&
-      Array.isArray(data.levels) &&
-      result.count === data.levels.length
+      !result ||
+      !input ||
+      !row?.royaltyTitle ||
+      !row.fixtureRecipient ||
+      row.id !== request.id ||
+      row.version !== request.version ||
+      (input.claim && input.levels.length < 2)
     )
-      return result
-    return
+      return
+    const expected = simulate(row.royaltyTitle, input.route, input.levels, input.claim, row.fixtureRecipient)
+    return canonical(result) === canonical({ ...binding, ...expected, paperVersion: row.version })
+      ? result
+      : undefined
   }
   // Internal review events deliberately leave the author's version unchanged.
   const receipt = updated.safeParse(value).data

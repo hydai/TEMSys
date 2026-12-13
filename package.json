@@ -21,6 +21,7 @@
     "lab:release": "node --test tests/relay/release.test.ts",
     "prelab:padding": "npm run build",
     "lab:padding": "node --test tests/relay/padding.test.ts",
+    "lab:royalty": "node --test tests/royalty.test.ts tests/royalty-privacy.test.ts",
     "prelab:recovery": "npm run build",
     "lab:recovery": "node --test tests/relay/recovery.test.ts",
     "pretest": "npm run build",
