@@ -1,51 +1,65 @@
 import { escape, render } from './render.ts'
 import { passages } from './passages.ts'
 import { licenseURL, type Medium, type Revision } from './shared.ts'
+import { clipLimit, type Clip } from './clips.ts'
+import { ensure } from './store.ts'
+import { playback, player, slideStyle } from './presentation.ts'
 
-// Only extract text from the public projection. Images and voices need their own clearance.
-export function storyboard(r: Revision, kind: Medium) {
-  const notes = passages(render(r).html).flatMap((p) => p.text.split(/(?<=[。！？])\s*/u))
-  const count = kind === '宣傳' ? 2 : kind === '摘要' ? 4 : 6
-  return [
-    r.title,
-    ...notes
-      .filter(Boolean)
-      .slice(0, count)
-      .map((x) => Array.from(x).slice(0, 86).join('')),
-  ].join('\n')
+// Use the reader's anchors. Keep the tails of long sentences available, even
+// when the opening excerpt has already filled the storyboard.
+export function mediaSources(r: Revision) {
+  const clips: Clip[] = []
+  for (const { anchor, text } of passages(render(r).html)) {
+    let part = 0
+    for (const sentence of text.split(/(?<=[。！？])\s*/u))
+      for (const [piece] of sentence.matchAll(/.{1,86}/gu))
+        if (piece.trim()) clips.push({ id: anchor + '/' + ++part, text: piece.trim() })
+  }
+  return clips
 }
-export function adaptation(r: Revision, article: string, kind: Medium, content: string) {
+
+export function storyboard(r: Revision, kind: Medium, ids?: string[], sources = mediaSources(r)) {
+  const clips = ids ?? sources.slice(0, clipLimit(kind)).map((c) => c.id)
+  ensure(
+    clips.length && clips.length <= clipLimit(kind) && new Set(clips).size === clips.length,
+    '請選擇符合數量限制且不重複的原文片段',
+    422,
+  )
+  const captions = clips.map((id) => {
+    const source = sources.find((c) => c.id === id)
+    ensure(source, '找不到本版原文片段', 422)
+    return source.text
+  })
+  return { clips, content: [r.title.replace(/\s+/gu, ' '), ...captions].join('\n') }
+}
+export function adaptation(r: Revision, article: string, kind: Medium, content: string, clips?: string[]) {
   const captions = content.split('\n')
-  const credit =
-    r.byline +
-    ' · ' +
-    r.title +
-    ' · v' +
-    r.number +
-    ' · 改作摘錄 · CC BY-SA 4.0\nread/' +
-    article +
-    '/v' +
-    r.number +
-    '/\n' +
-    r.root
+  const path = 'read/' + article + '/v' + r.number + '/'
+  const references = clips?.map((id, i) => {
+    const [anchor, part] = id.split('/')
+    return i + 1 + ' · ' + path + 'index.html#' + anchor + ' · 片段 ' + part
+  })
+  const credit = `${r.byline} · ${r.title} · v${r.number} · 改作摘錄`
+  const sources = [path, r.root, ...(references ? ['', '摘錄出處（依出場順序）', ...references] : [])].join(
+    '\n',
+  )
   if (kind === '摘要')
-    return { filename: 'summary.txt', content: content + '\n\n' + credit + '\n' + licenseURL }
+    return {
+      filename: 'summary.txt',
+      content: `${content}\n\n${credit} · CC BY-SA 4.0\n${sources}\n${licenseURL}`,
+    }
   const narration = kind === '音訊'
   const frames = captions
-    .map(
-      (caption, i) =>
-        '<li style="--i:' +
-        i +
-        '"><small>TEM　/　' +
-        (i + 1) +
-        '　' +
-        kind +
-        '</small><p>' +
-        escape(caption) +
-        '</p></li>',
-    )
+    .map((caption, i) => {
+      const progress = (((i + 1) * 100) / captions.length).toFixed(2)
+      const source = clips?.[i - 1]?.split('/')[0].replace('passage-', '段落 ')
+      const label = source ?? (i ? kind : '篇名')
+      return `<li style="--progress:${progress}%"><small>${i + 1} / ${captions.length}　·　${escape(label)}</small><p>${escape(caption)}</p></li>`
+    })
     .join('')
-  const controls = narration ? '<button type="button">以本機語音朗讀</button><span role="status"></span>' : ''
+  const controls = narration
+    ? '<button type="button">以本機語音朗讀</button><span role="status"></span>'
+    : `<header><b>TEM</b><span>專欄${kind}　/　v${r.number}</span></header>` + playback
   const script = narration
     ? `<script>
  document.querySelector("button").onclick=()=>{
@@ -59,13 +73,7 @@ export function adaptation(r: Revision, article: string, kind: Medium, content: 
  }
  }
  </script>`
-    : ''
-  const animated = narration
-    ? ''
-    : `@media (prefers-reduced-motion:no-preference){
- ol{display:grid;min-height:62vh} li{grid-area:1/1;opacity:0;animation:frame 6s ease both;animation-delay:calc(var(--i)*6s)}li:last-child{animation-name:last}
- @keyframes frame{0%,100%{opacity:0;transform:translateY(15px)}10%,90%{opacity:1;transform:none}}
- @keyframes last{0%{opacity:0;transform:translateY(15px)}10%,100%{opacity:1;transform:none}}}`
+    : player
   return {
     filename: 'tem-' + kind + '.html',
     content:
@@ -77,7 +85,7 @@ export function adaptation(r: Revision, article: string, kind: Medium, content: 
       escape(r.title) +
       `</title><style>
  body{background:#103834;color:#fff7eb;font-family:system-ui,sans-serif;padding:5vw;margin:auto;max-width:1100px}ol{padding:0;list-style:none}li{align-self:center;border-left:4px solid #ed995e;padding:3vw;overflow-wrap:anywhere}p{font-size:clamp(1.4rem,4vw,3.2rem);margin:.5em 0}small{color:#ffbd84;letter-spacing:.2em}footer{white-space:pre-wrap;overflow-wrap:anywhere}a{color:#ffbd84}button{padding:1em}` +
-      animated +
+      (narration ? '' : slideStyle) +
       `</style></head><body>` +
       controls +
       '<ol>' +
@@ -86,7 +94,11 @@ export function adaptation(r: Revision, article: string, kind: Medium, content: 
       escape(credit) +
       '\n<a rel="noreferrer" href="' +
       licenseURL +
-      '">授權條款</a></footer>' +
+      '">CC BY-SA 4.0</a><details><summary>' +
+      (references ? '刊出版與摘錄出處' : '刊出版資訊') +
+      '</summary>' +
+      escape(sources) +
+      '</details></footer>' +
       script +
       '</body></html>',
   }
