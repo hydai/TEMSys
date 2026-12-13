@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { Store } from '../packages/store.ts'
 import { recipientCheckpoint } from '../packages/recipients.ts'
 import { buildSite } from '../packages/publisher.ts'
+import { decryptDraft } from '../apps/draft-file.ts'
 import { once } from 'node:events'
 import { setTimeout as wait } from 'node:timers/promises'
 delete process.env.TEM_CONTAINER
@@ -22,6 +23,7 @@ const tmp = mkdtempSync(resolve('.local', 'e2e-'))
 const db = new Store(tmp)
 const password = 'synthetic-sample'
 const publicationPassword = 'synthetic-publication'
+const draftPassword = 'synthetic-draft-only'
 db.manage('editor', 'editor', password)
 db.manage('referee', 'reviewer', password)
 db.manage('keeper', 'admin', password)
@@ -101,7 +103,10 @@ async function newPage(n: number, width = 1360) {
       errors.push('External request')
       return route.abort()
     }
-    if (n === 0 && [password, publicationPassword].some((secret) => req.postData()?.includes(secret)))
+    if (
+      n === 0 &&
+      [password, publicationPassword, draftPassword].some((secret) => req.postData()?.includes(secret))
+    )
       errors.push('Local passphrase sent')
     if (n === 0 && req.url().endsWith('/api/message') && req.postData()?.includes(invite))
       errors.push('Grant sent with manuscript')
@@ -191,6 +196,70 @@ async function newPage(n: number, width = 1360) {
   })
   await page.goto(root(n))
   return page
+}
+async function saveDraft(page: Page, path: string) {
+  await page.getByText('離線草稿', { exact: true }).click()
+  await page.getByLabel('草稿密碼').fill(draftPassword)
+  const download = page.waitForEvent('download')
+  await click(page, '下載加密草稿')
+  const file = await download
+  assert.equal(file.suggestedFilename(), 'tem-draft.temdraft')
+  await file.saveAs(path)
+  await visible(page, '已下載加密草稿，請另存密碼。')
+  assert.equal(await page.getByLabel('草稿密碼').inputValue(), '')
+}
+async function loadDraft(page: Page, path: string, secret = draftPassword) {
+  const input = page.getByLabel('加密草稿檔')
+  if (!(await input.isVisible()))
+    await page
+      .locator('summary')
+      .filter({ hasText: /^(離線草稿|匯入修訂草稿)$/ })
+      .click()
+  await input.setInputFiles(path)
+  await page.getByLabel('草稿密碼').fill(secret)
+  await click(page, '匯入草稿')
+}
+const importedDraft = '已匯入本機草稿，請重新核對內容與投稿設定。'
+async function checkLocalDraft(path: string) {
+  const page = await newPage(0, 390)
+  const requests: string[] = []
+  page.on('request', (r) => requests.push(r.url()))
+  await page.context().setOffline(true)
+  await loadDraft(page, path)
+  await visible(page, importedDraft)
+  const title = page.getByLabel('文章標題')
+  assert.equal(await title.inputValue(), '待續新稿')
+  assert.equal(await page.getByLabel('AI 使用說明').inputValue(), '合成範例 · 僅供本機試驗')
+  assert.equal(await page.getByLabel('主題標籤').inputValue(), 'Ethereum,Merkle Tree')
+  assert.equal(await page.getByLabel('稿費意向').inputValue(), '領取')
+  assert.equal(await page.getByLabel('一次性投稿額度').inputValue(), '')
+  assert.ok(await button(page, '建立並下載復原包').isVisible())
+  assert.ok(await button(page, '送出投稿').isDisabled())
+  const copy = join(tmp, 'offline-copy.temdraft')
+  await saveDraft(page, copy)
+  const read = (name: string) => decryptDraft(new Blob([readFileSync(name)]), draftPassword, null)
+  assert.deepEqual(await read(copy), await read(path))
+  await title.fill('保留本機內容')
+  await page.locator('.cm-content').press('Control+Home')
+  await page.keyboard.insertText('PRIVATE_BEFORE_LOAD')
+  await page.getByLabel(/已檢查內文/).check()
+  await loadDraft(page, path, 'incorrect-password')
+  await visible(page, '無法解開草稿，請核對檔案及草稿密碼')
+  assert.equal(await title.inputValue(), '保留本機內容')
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1))
+  const dialog = page.waitForEvent('dialog')
+  await Promise.all([loadDraft(page, path), dialog.then((d) => d.dismiss())])
+  assert.equal(await title.inputValue(), '保留本機內容')
+  assert.ok(await page.getByLabel(/已檢查內文/).isChecked())
+  page.once('dialog', (d) => d.accept())
+  await loadDraft(page, path)
+  await visible(page, importedDraft)
+  assert.equal(await title.inputValue(), '待續新稿')
+  assert.ok(!(await page.getByLabel(/已檢查內文/).isChecked()))
+  await page.locator('.cm-content').press('ControlOrMeta+z')
+  assert.doesNotMatch(await page.locator('.cm-content').innerText(), /PRIVATE_BEFORE_LOAD/)
+  assert.deepEqual(requests, [])
+  await page.close()
 }
 async function checkPrevious(page: Page, action: string) {
   await button(page, action).waitFor()
@@ -505,6 +574,12 @@ try {
   await second.getByLabel('一次性投稿額度').fill(otherInvite)
   await click(second, '預先領取額度')
   await visible(second, '額度已就緒')
+  const newDraft = join(tmp, 'new.temdraft')
+  await saveDraft(second, newDraft)
+  const data = await decryptDraft(new Blob([readFileSync(newDraft)]), draftPassword, null)
+  assert.equal(data.base, null)
+  assert.ok(!JSON.stringify(data).includes(otherInvite))
+  await checkLocalDraft(newDraft)
   await recover(second)
   await click(second, '撰寫新版')
   await second.getByLabel('文章標題').fill('另一頁的修訂')
@@ -522,6 +597,13 @@ try {
   })
   const credit = author.getByLabel('image-1.png 來源及表彰')
   await credit.fill('合成插圖')
+  const withImage = join(tmp, 'illustrated.temdraft')
+  await saveDraft(author, withImage)
+  await author.reload()
+  await recover(author)
+  await loadDraft(author, withImage)
+  await visible(author, importedDraft)
+  assert.equal(await credit.inputValue(), '合成插圖')
   await click(author, '預覽')
   const images = author.locator('.prose img')
   await images.nth(1).waitFor()
@@ -1010,6 +1092,8 @@ try {
   await click(second, '更新進度')
   await click(second, '撰寫新版')
   await second.getByLabel('文章標題').fill('舊分頁修訂')
+  const staleDraft = join(tmp, 'revision.temdraft')
+  await saveDraft(second, staleDraft)
   await click(second, '回到審稿進度')
   const third = await newPage(0)
   await recover(third, secondBackup)
@@ -1028,6 +1112,17 @@ try {
   await click(editor, '要求修訂')
   await visible(editor, '待修訂')
   await click(second, '更新進度')
+  const restored = await newPage(0)
+  await recover(restored, secondBackup)
+  await loadDraft(restored, withImage)
+  await visible(restored, '草稿與目前稿件的起始稿版不符')
+  await loadDraft(restored, staleDraft)
+  await visible(restored, importedDraft)
+  assert.equal(await restored.getByLabel('文章標題').inputValue(), '舊分頁修訂')
+  assert.ok(await button(restored, '送回修訂').isDisabled())
+  assert.ok(await restored.getByLabel('曾在其他地方發表').isDisabled())
+  assert.equal(await restored.getByLabel('非識別性說明').inputValue(), '合成既刊來源')
+  await restored.close()
   await click(second, '檢視以第 1 版為基礎的草稿')
   second.on('dialog', (d) => d.accept())
   await click(second, '改以目前稿版為基礎')
@@ -1178,7 +1273,8 @@ try {
   assert.ok(logs.every((x) => ![invite, password, 'Merkle', 'referee'].some((v) => x.includes(v))))
 } catch (e) {
   console.error(errors, logs.slice(-4))
-  for (const page of pages) console.error((await page.locator('body').innerText()).slice(-420))
+  for (const page of pages)
+    if (!page.isClosed()) console.error((await page.locator('body').innerText()).slice(-420))
   throw e
 } finally {
   await browser.close()
@@ -1190,5 +1286,5 @@ try {
   rmSync(tmp, { recursive: true, force: true, maxRetries: 3 })
 }
 console.log(
-  'Local browser OK. Covered recovery, receipts, rotation, draft isolation, glossary changes, discussions, staff conflicts, sessions, consent, publication, simulated payments, animation, live and offline search, retraction and cleanup on desktop and mobile. No external page requests.',
+  'Local browser OK. Covered recovery, receipts, rotation, offline draft backups, draft isolation, glossary changes, discussions, staff conflicts, sessions, consent, publication, simulated payments, animation, live and offline search, retraction and cleanup on desktop and mobile. No external page requests.',
 )
