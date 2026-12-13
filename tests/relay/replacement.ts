@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict'
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
+import { PNG } from 'pngjs'
 import { staffAction, writerAction } from '../../packages/editorial.ts'
 import { issue, publicIssuer } from '../../packages/issuer.ts'
 import { keypair, sha, signed } from '../../packages/proofs.ts'
@@ -10,13 +11,31 @@ import { buildSite, work } from '../../packages/publisher.ts'
 import { finishCredit, prepareCredit } from '../../packages/quota.ts'
 import { snapshot, snapshotIssuer } from '../../packages/recovery.ts'
 import { advanceRecipient, recipientCheckpoint } from '../../packages/recipients.ts'
-import { authorization, blank, canonical, policy, randomID, type Action } from '../../packages/shared.ts'
+import {
+  authorization,
+  blank,
+  canonical,
+  policy,
+  randomID,
+  releaseMessage,
+  type Action,
+  type Row,
+} from '../../packages/shared.ts'
 import { secret, Store } from '../../packages/store.ts'
 import { pin, scratch } from './fixture.ts'
 import { labEdition } from './edition.ts'
 
 export function author() {
   return { id: randomID(), ...keypair() }
+}
+export function consent({ article, revision }: Row) {
+  return {
+    root: revision.root,
+    policy,
+    permissions: [],
+    rights: '本人擁有權利',
+    signature: signed(releaseMessage(article, revision, 'author'), keypair().privateKey),
+  }
 }
 export function envelope(
   person: ReturnType<typeof author>,
@@ -41,6 +60,7 @@ export async function capture(out: string) {
     const password = secret()
     db.manage('editor', 'editor', password)
     db.manage('reviewer', 'reviewer', secret())
+    db.manage('unassigned', 'reviewer', secret())
     const session = db.login('editor', password)
     const reviewer = db.token('reviewer')
     const grants = Array.from({ length: 4 }, () => issuer.invite())
@@ -64,17 +84,48 @@ export async function capture(out: string) {
         ? staffAction(db, token, cmd)
         : writerAction(db, envelope(person, cmd, db.challenge('author')))
     }
-    const draft = { ...blank(), title: '合成出刊稿', markdown: '一篇供復原演練使用的文章。', reward: '領取' }
-    act(published, 'submit', { invite: credits[0], draft })
+    const base = { ...blank(), reward: '領取' }
+    const image = new PNG({ width: 2, height: 1 })
+    image.data.set([10, 50, 100, 255, 10, 50, 100, 255])
+    const draft = {
+      ...base,
+      title: '合成出刊稿',
+      markdown: [
+        '備份時核對摘要。還原後再次核對摘要。',
+        '![兩個同色像素](assets/image-1.png)',
+        '~~~ts\nconst sameDigest = before === after\n~~~',
+        '$$\nH(x) = H(y)\n$$',
+      ].join('\n\n'),
+      assets: [
+        {
+          name: 'image-1.png',
+          credit: '合成圖',
+          rights: 'CC0',
+          data: PNG.sync.write(image).toString('base64'),
+        },
+      ],
+    }
+    act(published, 'submit', {
+      invite: credits[0],
+      draft: { ...base, title: draft.title, markdown: 'PRIVATE_DRAFT_A' },
+    })
+    act(published, 'assign', { reviewers: ['reviewer'] }, session)
+    assert.throws(() => act(published, 'read', {}, db.token('unassigned')), /找不到稿件/)
+    act(
+      published,
+      'comment',
+      { required: true, internal: false, body: '請說明核對方法', anchor: null },
+      reviewer,
+    )
+    act(published, 'return', {}, session)
+    const thread = db.getPaper(published.id)!.row.threads[0].id
+    act(published, 'reply', { thread, body: '已加入說明' })
+    act(published, 'revise', { seq: 1, draft })
+    act(published, 'resolve', { thread }, reviewer)
     act(published, 'assign', { reviewers: ['reviewer'] }, session)
     act(published, 'vote', {}, reviewer)
     act(published, 'accept', {}, session)
-    act(published, 'consent', {
-      root: db.getPaper(published.id)!.row.revision.root,
-      policy,
-      permissions: [],
-      rights: '本人擁有權利',
-    })
+    act(published, 'consent', consent(db.getPaper(published.id)!.row))
     act(published, 'schedule', { when: 0 }, session)
     work(db)
     assert.equal(db.getPaper(published.id)?.row.status, 'Published')
@@ -97,7 +148,14 @@ export async function capture(out: string) {
     }
     assert.ok(receipt && earlier)
     const checkpoint = recipientCheckpoint(receipt)
-    act(inReview, 'submit', { invite: credits[1], draft: { ...draft, title: '待修訂合成稿' } })
+    const prior = {
+      ...base,
+      title: '既刊合成稿',
+      markdown: 'PRIVATE_DRAFT_B',
+      prior: true,
+      source: 'PRIVATE_ORIGIN_B',
+    }
+    act(inReview, 'submit', { invite: credits[1], draft: prior })
     act(inReview, 'assign', { reviewers: ['reviewer'] }, session)
     act(
       inReview,
@@ -111,6 +169,8 @@ export async function capture(out: string) {
     const signerDigest = snapshotIssuer(issuer, join(out, 'issuer.tem'), signerPass, issuerId)
     const editorialDigest = await snapshot(db, join(out, 'editorial.tem'), editorialPass)
     return {
+      publisher: db.get('public')!,
+      prior,
       issuerId,
       edition,
       signerDigest,

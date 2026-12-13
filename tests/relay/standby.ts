@@ -15,10 +15,10 @@ import {
   verifyRecipientHistory,
 } from '../../packages/recipients.ts'
 import { reconcileRegistration, simulationEvents } from '../../packages/royalty.ts'
-import { blank, randomID, type Row } from '../../packages/shared.ts'
+import { blank, eligibility, randomID, type Row } from '../../packages/shared.ts'
 import { Store } from '../../packages/store.ts'
 import { fixture, scratch } from './fixture.ts'
-import { author, type capture, envelope } from './replacement.ts'
+import { author, type capture, consent, envelope } from './replacement.ts'
 
 export async function rehearse(
   t: TestContext,
@@ -147,8 +147,10 @@ export async function rehearse(
       return (await res.json()) as Row
     }
     assert.equal((await send(published, 'read', {}, 0, inReview.id)).status, 404)
+    assert.equal((await send(inReview, 'read', {}, 0, published.id)).status, 404)
     const release = await read(published)
     assert.equal(release.status, 'Published')
+    assert.equal(eligibility(release.revision), '可模擬評級')
     const { receipt, addresses } = material
     assert.deepEqual(checkReceipt(release, receipt, checkpoint), receipt)
     assert.ok(!JSON.stringify(release).includes(checkpoint))
@@ -167,13 +169,15 @@ export async function rehearse(
     assert.throws(() => compare([addresses[0]]), /核對檔/)
     assert.throws(() => compare([addresses[0], 'wallet:' + randomID(), addresses[0]]), /核對檔/)
     const editorToken = db.login('editor', material.password)
+    const simulation = { route: 'admin', levels: [20, 80], claim: true }
     const payment = staffAction(db, editorToken, {
       id: published.id,
       version: release.version,
       action: 'simulation',
       op: randomID(),
-      data: { route: 'admin', levels: [20, 80], claim: true },
-    }) as { units: string }
+      data: simulation,
+    }) as { units: string; status: string }
+    assert.equal(payment.status, '模擬已領')
     assert.equal(payment.units, '50000000')
     const address = 'wallet:' + randomID()
     const change = await send(
@@ -191,6 +195,12 @@ export async function rehearse(
     const revision = await read(inReview)
     assert.equal(revision.status, 'ChangesRequested')
     assert.equal(revision.threads[0].state, 'open')
+    assert.equal(revision.revision.source, material.prior.source)
+    const revise = {
+      seq: revision.revision.seq,
+      draft: { ...material.prior, markdown: '以兩個獨立目錄模擬備份與還原。' },
+    }
+    assert.equal((await send(inReview, 'revise', revise, revision.version)).status, 409)
     const reply = await send(
       inReview,
       'reply',
@@ -198,7 +208,42 @@ export async function rehearse(
       revision.version,
     )
     assert.equal(reply.status, 200)
-    assert.equal((await read(inReview)).threads[0].state, 'answered')
+    const answered = await read(inReview)
+    assert.equal(answered.threads[0].state, 'answered')
+    assert.equal((await send(inReview, 'revise', revise, answered.version)).status, 200)
+    const staff = (token: string, action: string, data = {}) =>
+      staffAction(db, token, {
+        id: inReview.id,
+        version: db.getPaper(inReview.id)!.row.version,
+        action,
+        op: randomID(),
+        data,
+      })
+    const reviewer = db.token('reviewer')
+    staff(editorToken, 'assign', { reviewers: ['reviewer'] })
+    assert.throws(() => staff(reviewer, 'vote'), /必要討論/)
+    staff(reviewer, 'resolve', { thread: revision.threads[0].id })
+    assert.throws(() => staff(editorToken, 'accept'), /獨立審查/)
+    staff(reviewer, 'vote')
+    staff(editorToken, 'accept')
+    const accepted = await read(inReview)
+    assert.equal(accepted.status, 'Accepted')
+    assert.equal((await send(inReview, 'consent', consent(accepted), accepted.version)).status, 200)
+    staff(editorToken, 'schedule', { when: 0 })
+    work(db)
+    const prior = await read(inReview)
+    assert.equal(prior.status, 'Published')
+    assert.equal(prior.revision.reward, '領取')
+    assert.equal(eligibility(prior.revision), '既刊不列獎勵')
+    assert.equal(prior.royaltyTitle, undefined)
+    assert.equal(prior.fixtureRecipient, undefined)
+    assert.equal(db.one("SELECT 1 FROM outbox WHERE id=? AND dest='system/royalty'", inReview.id), undefined)
+    assert.equal(
+      (await send(inReview, 'recipient', { address: 'wallet:' + randomID(), previous: null }, prior.version))
+        .status,
+      403,
+    )
+    assert.throws(() => staff(editorToken, 'simulation', simulation), /無模擬領款資格/)
 
     const newPaper = author()
     const draft = { ...blank(), title: '復原後新稿', markdown: '全新合成稿' }
@@ -218,6 +263,7 @@ export async function rehearse(
     await finishCredit(await prepareCredit(material.unusedGrant, trust.publicKey), issue)
     assert.equal(db.all('SELECT * FROM spent').length, 3)
     assert.equal(db.papers().length, 3)
+    assert.equal(db.getPaper(newPaper.id)!.row.status, 'Submitted')
     assert.equal(logBytes(), 0)
     t.diagnostic(
       'Recovered both services and verified the mirror in ' +
