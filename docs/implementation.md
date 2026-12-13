@@ -26,7 +26,7 @@
 | [shared.ts](../packages/shared.ts)、[editorial.ts](../packages/editorial.ts)、[store.ts](../packages/store.ts) | Zod 契約、狀態及授權檢查、SQLite WAL 交易及 outbox |
 | [render.ts](../packages/render.ts)、[passages.ts](../packages/passages.ts)、[lint.ts](../tools/lint.ts) | 預覽與出刊共用解析器、渲染文字定位、詞彙和離線連結檢查 |
 | [proofs.ts](../packages/proofs.ts)、[archive.ts](../packages/archive.ts)、[publisher.ts](../packages/publisher.ts) | 版本摘要與簽章、內容核對、Git 發行與鏡像、提醒及重試 |
-| [reader.ts](../apps/reader.ts)、[search.js](../apps/search.js)、[selector.ts](../packages/selector.ts)、[media.ts](../packages/media.ts) | 離線重建、全文與問答引用、選用本機模型及改作草案 |
+| [reader.ts](../apps/reader.ts)、[search.js](../apps/search.js)、[topics.ts](../packages/topics.ts)、[selector.ts](../packages/selector.ts)、[media.ts](../packages/media.ts) | 離線重建、題材比對、全文與問答引用、選用本機模型及改作草案 |
 | [royalty.ts](../packages/royalty.ts)、[membership.ts](../tools/membership.ts) | 合成 v2 事件回放與隔離的 Semaphore 資格及評級實驗 |
 | [qualification.ts](../tools/qualification.ts)、[qualification-sample.ts](../tools/qualification-sample.ts) | 本機合成群組、單次挑戰、驗證器與三篇合成出版樣稿。沒有授予網站角色或新增後台資料表 |
 | [build.ts](../tools/build.ts)、[manage.ts](../tools/manage.ts)、[recovery.ts](../packages/recovery.ts) | esbuild、初始設定、CLI、備份及復原 |
@@ -283,9 +283,16 @@ A 是未發表、含圖片、兩處重複選文、程式碼和數學式的新稿
 
 ## I17 搜尋與衍生內容
 
-依 [S17](extensions.md#s17-搜尋與衍生內容) 先建立靜態中文搜尋及版本索引，再接授權過濾、段落引用與撤稿失效。官方媒體工作獨立審核。編輯取消選段時，`AbortController` 讓可用性檢查、工作階段建立或推論中的等待立即結束。選段器釋放已建立或稍後才建立的工作階段，取消後不送出 `selectMedia`。`selectMedia` 和 `approveMedia` 須攜帶畫面中草案的 `jobVersion`，每次改選都遞增版本。舊分頁送出時回傳 409，須重新核對。
+依 [S17](extensions.md#s17-搜尋與衍生內容)，[閱讀站建置器](../apps/reader.ts)與[題材排序](../packages/topics.ts)共用 `SearchEntry`。建置器從最新公開版本輸出段落和原文錨點。`search.json` 及 `search-data.js` 沿用同一資料格式，不需資料庫遷移。閱讀站樣式 [search.css](../apps/search.css) 從搜尋入口打包，隨閱讀器建置清單驗證，不改變作者端的公開檔案。
 
-**T17**　中英混合問題能回到對應段落。搜尋以 `AbortController` 通知選文器取消。模擬延遲建立及不回應的模型，確認改查詢後每個舊工作階段只釋放一次，無須等待推論完成。核對未完成的提問和進度提示已消失。延後「清除問答」觸發的索引回應，確認已完成的問答立即清空，下一次模型輸入沒有前一題，遲到的回應也不會清掉新答案。模型回應後，先前完成的引用仍在，已取消的結果不再出現。未出刊、已撤稿及無權資料不可引用。無來源時不編造答案。編輯在模型無回應時取消選段，應可更新、返回清單或登出。讓模型稍後回應，核對沒有送出寫入請求，草案保持不變。產製後撤回官方同意應阻止發行。
+- `topicSearch` 為每次查詢整理詞典與查詢概念，逐篇掃描公開欄位，保留每篇得分最高的十二段。全文比對仍在瀏覽器完成，文庫擴大時須量測下載量及輸入延遲。
+- `excerpt` 擷取第一個命中處前最多約 70 個 UTF-16 單位，通常共約 200 個，必要時延伸到關鍵詞末尾。保護代理對邊界，供清單、問答和裝置端候選共用。`candidates` 依文章輪流取段，不足時不以無關段落補齊。
+- [搜尋介面](../apps/search.js)以文字節點與 `mark` 建立摘要，查詢不寫入網址。線上讀取和模型回傳都受查詢序號約束。除了核對各篇的文章 ID、版次和 root，也比對公開詞典，避免只改詞典時沿用舊候選。
+- 官方媒體工作獨立審核。編輯取消選段時，`AbortController` 讓可用性檢查、工作階段建立或推論中的等待立即結束。選段器釋放已建立或稍後才建立的工作階段，取消後不送出 `selectMedia`。`selectMedia` 和 `approveMedia` 須攜帶畫面中草案的 `jobVersion`，每次改選都遞增版本。舊分頁送出時回傳 409，須重新核對。
+
+**T17**　執行 [七項題材測試](../tests/topics.test.ts)，涵蓋兩千個重複段落、詞典別名及跨語譯名、縮寫邊界、技術識別字、無內文依據、長段落及同分順序。依[本機手冊](local.md#比對已刊題材)執行瀏覽器演練。`compareTopics` 在 390 像素寬度驗證三篇合成稿的排序與版次、標記文字、跨篇引文、查詢不外傳、模型等待期間的詞典回滾及無命中時不呼叫模型。另以離線包直接點選搜尋結果，核對網址錨點與實際原文。
+
+中英混合問題能回到對應段落。搜尋以 `AbortController` 通知選文器取消。模擬延遲建立及不回應的模型，確認改查詢後每個舊工作階段只釋放一次，無須等待推論完成。核對未完成的提問和進度提示已消失。延後「清除問答」觸發的索引回應，確認已完成的問答立即清空，下一次模型輸入沒有前一題，遲到的回應也不會清掉新答案。模型回應後，先前完成的引用仍在，已取消的結果不再出現。未出刊、已撤稿及無權資料不可引用。無來源時不編造答案。編輯在模型無回應時取消選段，應可更新、返回清單或登出。讓模型稍後回應，核對沒有送出寫入請求，草案保持不變。產製後撤回官方同意應阻止發行。
 
 ## I18 舊文遷移
 
@@ -302,5 +309,5 @@ A 是未發表、含圖片、兩處重複選文、程式碼和數學式的新稿
 | T10 至 T12 | macOS 和 Linux 重算 [S10 向量](publication.md#可重算的最小例子)、中斷補登、未授權檔案、Git Bundle 獨立建站、版本更正、撤稿及重試 | 跨管理域同步、清理外部快取與歷史副本 |
 | T13 | [合成事件回放](royalty.md)、[兩條登記路徑的關聯實驗](royalty.md#登記與改址實驗)、評級、改址、撤銷、重組、領取狀態 | 真實 ZK Email、代理合約、代幣與款項 |
 | T14 | [本機演練](local.md)與兩服務 Compose。新目錄及斷網容器復原，分端核對簽發、花費、接續審稿與出版鏡像，[雙稿交接及重建](#雙稿交接驗證) | 異地故障、正式網域、維運目標及定時備份策略 |
-| T15 至 T17 | 作者與出版者 Ed25519、單版離線驗證、參照目錄核對、批次 Merkle、發表金鑰挑戰、四人 Semaphore 群組及重送實驗、問答引用與本機動畫匯出 | 鏈上存證、隱藏文章的屬性證明、外部身分發行、真實模型品質與媒體散布 |
+| T15 至 T17 | 作者與出版者 Ed25519、單版離線驗證、參照目錄核對、批次 Merkle、發表金鑰挑戰、四人 Semaphore 群組及重送實驗、跨篇題材比對、問答引用與本機動畫匯出 | 鏈上存證、隱藏文章的屬性證明、外部身分發行、真實模型品質與媒體散布 |
 | T18 | 保留[歷史內容規格](extensions.md#s18-舊文遷移) | D01 另案，未讀取、匯入或重發舊稿 |
