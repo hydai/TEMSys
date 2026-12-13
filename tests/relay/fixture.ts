@@ -21,7 +21,14 @@ type Receipt = {
   issued: boolean
   accepted: boolean
 }
-type Flow = { type: 'flow'; role: string; handshake: boolean; plaintext: boolean; reply: boolean }
+type Flow = {
+  type: 'flow'
+  role: string
+  handshake: boolean
+  plaintext: boolean
+  reply: boolean
+  bytes?: { request: number; response: number }
+}
 // An observer who can combine both streams guesses the nth issuance paid for
 // the nth new submission. Only the test controller knows the true pairing.
 export function orderProbe(received: Receipt[], db: Store, issuedFor: string[]) {
@@ -48,8 +55,11 @@ export function scratch(t?: TestContext) {
 
 export async function fixture(
   t: TestContext,
-  restored?: { parent: string; issuerId: string; edition: Edition },
+  options?: { parent: string; issuerId: string; edition: Edition } | { measure: 'baseline' | 'padded' },
 ) {
+  const restored = options && 'parent' in options ? options : undefined
+  const measure = options && 'measure' in options ? options.measure : undefined
+  const mode = measure ?? 'padded'
   // Only this disposable test controller can inspect both stores.
   const parent = restored?.parent ?? scratch()
   const db = new Store(join(parent, 'editorial', 'data'))
@@ -104,7 +114,8 @@ export async function fixture(
   const verified = openEdition(authorDir, edition, pin, issuerId)
   async function start<T>(role: 'issuer' | 'editorial' | 'forwarder') {
     const relay = role === 'forwarder'
-    const child = fork(resolve('tests/relay', relay ? 'forwarder.ts' : 'service.ts'), [role, issuerId], {
+    const args = relay ? (measure ? ['measure'] : []) : [role, issuerId, mode]
+    const child = fork(resolve('tests/relay', relay ? 'forwarder.ts' : 'service.ts'), args, {
       cwd: relay ? parent : join(parent, role),
       silent: true,
       env: { PATH: process.env.PATH, NODE_NO_WARNINGS: '1' },
@@ -140,7 +151,7 @@ export async function fixture(
     editorial: { port: ports.editorial, cert: editorial.cert },
     publicKey: verified.publicKey,
   }
-  client = launcher(verified, trust)
+  client = launcher(verified, trust, mode)
   client.listen(0, '127.0.0.1')
   await once(client, 'listening')
   const origin = 'http://127.0.0.1:' + (client.address() as AddressInfo).port

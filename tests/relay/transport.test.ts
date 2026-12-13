@@ -65,6 +65,7 @@ test('fixed destinations strip browser identifiers and fail closed on misrouting
   assert.equal((await exchange(trust.editorial, '/api/issue', Buffer.from('{}'))).status, 404)
   assert.ok(flows.some((f) => f.reply && f.handshake))
   assert.ok(flows.every((f) => !f.plaintext))
+  assert.ok(flows.every((f) => !('bytes' in f)))
   await stopRelay()
   const count = received.length
   assert.equal((await post('/api/challenge')).status, 503)

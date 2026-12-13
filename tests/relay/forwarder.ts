@@ -4,6 +4,7 @@ import { createServer, connect, type AddressInfo } from 'node:net'
 import { once } from 'node:events'
 
 if (!process.send) throw Error('Lab process only')
+const measure = process.argv[2] === 'measure'
 process.on('disconnect', () => process.exit())
 async function listen(role: 'issuer' | 'editorial') {
   const server = createServer((client) => {
@@ -17,8 +18,7 @@ async function listen(role: 'issuer' | 'editorial') {
       socket.on('close', stop)
       socket.setTimeout(15000, stop)
     }
-    // Only report whether the expected handshake and the synthetic plaintext
-    // markers were observed. Keep a short overlap for split TCP chunks.
+    // Keep a short overlap for synthetic plaintext markers split across chunks.
     const markers = ['HTTP/1.', 'PROFILE_CANARY', 'PAPER_CANARY', '"grant"', '"signature"']
     let handshake = false,
       plaintext = false
@@ -34,7 +34,15 @@ async function listen(role: 'issuer' | 'editorial') {
       handshake = chunk[0] === 0x16
     })
     client.on('close', () =>
-      process.send?.({ type: 'flow', role, handshake, plaintext, reply: upstream.bytesRead > 0 }),
+      process.send?.({
+        type: 'flow',
+        role,
+        handshake,
+        plaintext,
+        reply: upstream.bytesRead > 0,
+        // Counts include the TLS handshake. Never report addresses or connection IDs.
+        ...(measure ? { bytes: { request: client.bytesRead, response: upstream.bytesRead } } : {}),
+      }),
     )
     client.pipe(upstream).pipe(client)
   })
