@@ -3,6 +3,7 @@ import { join, resolve, dirname } from 'node:path'
 import { zipSync } from 'fflate'
 import { inspect, list, type Edition } from '../packages/archive.ts'
 import { passages } from '../packages/passages.ts'
+import type { SearchEntry } from '../packages/topics.ts'
 import { escape, render } from '../packages/render.ts'
 import { canonical, licenseURL } from '../packages/shared.ts'
 import { sha } from '../packages/proofs.ts'
@@ -59,7 +60,9 @@ function page(title: string, p: string, content: string, lang = 'zh-TW') {
     p +
     `reader/style.css"><link rel="stylesheet" href="` +
     p +
-    `reader/katex.min.css">
+    `reader/katex.min.css">` +
+    (p ? '' : '<link rel="stylesheet" href="reader/search.css">') +
+    `
  <link rel="alternate" type="application/rss+xml" href="` +
     p +
     `feed.xml"></head><body class="library">
@@ -100,16 +103,7 @@ write('batch.json', canonical(batch))
 write('README.md', readFileSync('README.md'))
 const sourceFiles = Object.fromEntries(list(out).map((file) => [file, readFileSync(join(out, file))]))
 write('source.zip', zipSync(sourceFiles))
-const index: {
-  id: string
-  title: string
-  byline: string
-  date: string
-  number: number
-  root: string
-  paragraphs: ReturnType<typeof passages>
-  tags: string[]
-}[] = []
+const index: SearchEntry[] = []
 for (const e of editions) {
   const { item, entry, draft: d, path } = e
   const link = articleURL(e)
@@ -206,8 +200,10 @@ writePage(
     '',
     `<div class="intro"><p class="eyebrow">TAIPEI ETHEREUM MEETUP　 /　 PUBLICATION</p><h1>以太坊技術專欄</h1>
  <p>從實作經驗出發，讀懂協議與密碼學。</p></div>
- <div class="search"><input maxlength="240" id="search" type="search" aria-label="搜尋專欄" placeholder="搜尋題目、內文與技術詞彙"><button id="ask">找出相關段落</button></div><div class="inline"><label><input type="checkbox" id="local-ai"> 使用已安裝的裝置端 AI 挑選引文</label><button id="clear" hidden>清除問答</button></div><div id="answers" aria-live="polite"></div>
- <div class="list-title"><h2>所有文章</h2><span>` +
+ <div class="search"><input maxlength="240" id="search" type="search" aria-label="搜尋專欄" aria-describedby="search-hint" placeholder="輸入題材、技術詞或問題"><button id="ask">找出相關段落</button></div>
+ <small id="search-hint">輸入關鍵詞即可比對已刊題材。查詢只在本機處理。</small>
+ <div class="inline"><label><input type="checkbox" id="local-ai"> 使用已安裝的裝置端 AI 挑選引文</label><button id="clear" hidden>清除問答</button></div><div id="answers" aria-live="polite"></div>
+ <div class="list-title"><h2>所有文章</h2><span aria-live="polite">` +
       live.length +
       ` 篇</span></div><div id="entries">` +
       live

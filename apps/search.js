@@ -1,12 +1,18 @@
 import { selectSources } from '../packages/selector.ts'
+import { candidates, excerpt, topicSearch } from '../packages/topics.ts'
+import './search.css'
 
 const input = document.querySelector('#search'),
   answers = document.querySelector('#answers')
 const clear = document.querySelector('#clear'),
   useAI = document.querySelector('#local-ai')
 const entries = document.querySelector('#entries')
-const rows = entries.getElementsByClassName('entry')
-const terms = new Intl.Segmenter('zh-TW', { granularity: 'word' })
+const heading = document.querySelector('.list-title h2')
+// The HTML and script may come from consecutive site generations.
+const found = document.createElement('strong')
+found.id = 'found'
+const total = document.createElement('span')
+document.querySelector('.list-title span').replaceChildren(found, total)
 let data,
   pending,
   prior = '',
@@ -25,84 +31,103 @@ async function current() {
   return res.json()
 }
 function same(a, b) {
-  return a.index.length === b.index.length && a.index.every((e, i) => e.root === b.index[i].root)
+  return (
+    a.index.length === b.index.length &&
+    a.index.every(
+      (e, i) => e.root === b.index[i].root && e.id === b.index[i].id && e.number === b.index[i].number,
+    ) &&
+    JSON.stringify(a.glossary) === JSON.stringify(b.glossary)
+  )
 }
-function updateCatalog(fresh) {
+function sourceLink(entry, passage) {
+  return (
+    'read/' +
+    encodeURIComponent(entry.id) +
+    '/v' +
+    entry.number +
+    '/index.html' +
+    (passage ? '#' + encodeURIComponent(passage.anchor) : '')
+  )
+}
+function sourceLabel(entry, passage) {
+  return (
+    'v' + entry.number + ' · ' + (passage ? passage.anchor.replace('passage-', '段落 ') : '僅標題或標籤符合')
+  )
+}
+function quote(parent, passage) {
+  const { before, match, after } = excerpt(passage)
+  const mark = document.createElement('mark')
+  mark.textContent = match
+  parent.append(before, mark, after)
+}
+function row(e, result) {
+  const link = document.createElement('a')
+  const passage = result?.passages[0]
+  link.href = result ? sourceLink(e, passage) : 'read/' + encodeURIComponent(e.id) + '/index.html'
+  link.dataset.id = e.id
+  link.className = 'entry'
+  const label = document.createElement('span')
+  label.className = 'eyebrow'
+  label.textContent = e.date + '　·　' + e.tags.join(' / ')
+  const title = document.createElement('h2')
+  title.textContent = e.title
+  link.append(label, title)
+  if (result) {
+    const topics = document.createElement('span')
+    topics.className = 'topic-terms'
+    topics.textContent = '符合　' + result.topics.join('、')
+    link.append(topics)
+    if (passage) {
+      const snippet = document.createElement('span')
+      snippet.className = 'topic-passage'
+      quote(snippet, passage)
+      link.append(snippet)
+    }
+  }
+  const byline = document.createElement('span')
+  byline.textContent = e.byline + (result ? '　·　' + sourceLabel(e, passage) : '') + '　↗'
+  link.append(byline)
+  return link
+}
+function updateCatalog(fresh, q = '') {
   if (!Array.isArray(fresh?.index) || !Array.isArray(fresh.glossary)) throw Error()
   const changed = !data || !same(data, fresh)
-  if (!changed) {
-    data = fresh
-    return false
-  }
-  reset()
-  const links = fresh.index.map((e) => {
-    const link = document.createElement('a')
-    link.href = 'read/' + encodeURIComponent(e.id) + '/index.html'
-    link.dataset.id = e.id
-    link.className = 'entry'
-    const label = document.createElement('span')
-    label.className = 'eyebrow'
-    label.textContent = e.date + '　·　' + e.tags.join(' / ')
-    const title = document.createElement('h2')
-    title.textContent = e.title
-    const byline = document.createElement('span')
-    byline.textContent = e.byline + '　↗'
-    link.append(label, title, byline)
-    return link
-  })
+  if (changed || entries.hidden) reset()
+  const { index, glossary } = fresh
+  const results = topicSearch(q, index, glossary)
+  const links = q ? results.map((result) => row(result.entry, result)) : index.map((e) => row(e))
   entries.replaceChildren(...links)
-  if (!links.length) entries.textContent = '還沒有已出刊的文章。'
-  document.querySelector('.list-title span').textContent = links.length + ' 篇'
+  if (!links.length) {
+    const empty = document.createElement('p')
+    empty.className = 'topic-empty'
+    empty.textContent = index.length ? '找不到符合的文章。請改用其他關鍵詞。' : '還沒有已出刊的文章。'
+    entries.append(empty)
+  }
+  heading.textContent = q ? '題材比對' : '所有文章'
+  found.textContent = q ? '符合 ' + results.length + ' / ' : ''
+  total.textContent = index.length + ' 篇'
   data = fresh
-  return true
+  entries.hidden = false
+  return results
 }
 function unavailable() {
   reset()
   data = undefined
   entries.hidden = true
   entries.replaceChildren()
-  document.querySelector('.list-title span').textContent = '待核對'
+  found.textContent = ''
+  total.textContent = '待核對'
   answers.textContent = '無法核對目前公開版本，請稍後再試。'
 }
 async function search(ask, version) {
-  const q = input.value.toLowerCase().trim()
+  const q = input.value.trim()
   const snapshot = await current()
   if (version !== generation) return
-  if (entries.hidden) reset()
-  updateCatalog(snapshot)
-  entries.hidden = false
+  const results = updateCatalog(snapshot, q)
   if (!q) {
     reset()
-    for (const row of rows) row.hidden = false
     return
   }
-  const { index, glossary } = data
-  const words = new Set(
-    [...terms.segment(q)]
-      .filter(
-        (x) =>
-          x.isWordLike &&
-          x.segment.length > 1 &&
-          !['什麼', '可以', '如何', '怎麼', '有沒有', '哪些', 'the', 'how', 'what', 'and'].includes(
-            x.segment,
-          ),
-      )
-      .map((x) => x.segment),
-  )
-  words.add(q)
-  for (const t of glossary) {
-    const family = [t.from, t.to, ...t.aliases].map((v) => v.toLowerCase())
-    if (family.some((x) => words.has(x) || q.includes(x))) family.forEach((x) => words.add(x))
-  }
-  const score = (v) =>
-    [...words].reduce((s, w) => s + (v.toLowerCase().includes(w) ? (w === q ? 4 : 1) : 0), 0)
-  const all = index.flatMap((e) =>
-    e.paragraphs.map(({ text, anchor }) => ({ e, text, anchor, rank: score(text) })),
-  )
-  let matches = all.filter((m) => m.rank > 0).sort((a, b) => b.rank - a.rank || a.text.length - b.text.length)
-  const found = new Set(matches.map((m) => m.e.id))
-  index.filter((e) => score(e.title + ' ' + e.tags.join(' '))).forEach((e) => found.add(e.id))
-  for (const r of rows) r.hidden = !found.has(r.dataset.id)
   if (!ask) return
   const question = document.createElement('h3')
   question.textContent = input.value
@@ -110,14 +135,18 @@ async function search(ask, version) {
   clear.hidden = false
   const note = document.createElement('small')
   answers.append(note)
-  if (useAI.checked && all.length) {
+  const options = candidates(results)
+  let matches = options
+  if (useAI.checked && options.length) {
     const controller = new AbortController()
     pending = { question, note, controller }
     note.textContent = '正在核對本機模型…'
-    const options = (matches.length ? matches : all).slice(0, 12)
     const chosen = await selectSources(
-      prior + '\n' + q,
-      options.map((c) => c.text),
+      prior + '\n' + q.toLowerCase(),
+      options.map(({ passage }) => {
+        const { before, match, after } = excerpt(passage)
+        return before + match + after
+      }),
       4,
       controller.signal,
     ).catch(() => null)
@@ -125,8 +154,9 @@ async function search(ask, version) {
     const fresh = await current()
     if (version !== generation) return
     pending = undefined
-    if (updateCatalog(fresh)) {
-      answers.textContent = '文章狀態已變更，請重新搜尋。'
+    if (!same(data, fresh)) {
+      updateCatalog(fresh, q)
+      answers.textContent = '文章或詞典已更新，請重新搜尋。'
       return
     }
     if (chosen) {
@@ -134,24 +164,18 @@ async function search(ask, version) {
       note.textContent = '裝置端 AI 選文 · 請核對原文'
     } else note.textContent = '沒有可用的本機模型，以下為關鍵字比對。'
   } else note.textContent = '依關鍵字與詞典摘錄'
-  prior = q
   if (!matches.length) {
     note.textContent = '公開文章沒有足夠的相關資料。'
+    prior = ''
     return
   }
-  for (const { e, text, anchor } of matches.slice(0, 4)) {
+  prior = q.toLowerCase()
+  for (const { entry, passage } of matches.slice(0, 4)) {
     const a = document.createElement('a')
-    a.href = 'read/' + e.id + '/v' + e.number + '/index.html#' + anchor
+    a.href = sourceLink(entry, passage)
     a.className = 'citation'
-    a.textContent =
-      text.slice(0, 240) +
-      (text.length > 240 ? '…' : '') +
-      '　— ' +
-      e.title +
-      ' · v' +
-      e.number +
-      ' · ' +
-      anchor.replace('passage-', '段落 ')
+    quote(a, passage)
+    a.append('　— ' + entry.title + ' · ' + sourceLabel(entry, passage))
     answers.append(a)
   }
 }
