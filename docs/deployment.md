@@ -69,3 +69,12 @@
 [分端復原演練](local.md#分端復原演練)以同一個合成測試控制程序模擬獨立保管。異地保管人、跨主機停寫程序、復原點之後的增量紀錄與對帳仍待實地驗證。
 
 若改用全代管，另驗證 [D1 匯出](https://developers.cloudflare.com/d1/best-practices/import-export-data/) 會阻塞其他要求且不支援含虛擬表的資料庫。搜尋索引宜獨立重建。物件以 [R2 S3 介面](https://developers.cloudflare.com/r2/api/s3/api/) 另行匯出並核對資料庫清單。[Queues 預設可能重複投遞](https://developers.cloudflare.com/queues/reference/delivery-guarantees/)，[Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/) 以 UTC 執行，仍沿用 S06 的去重與對帳設計。
+
+### 雙稿驗收交付條件
+
+1. 合成稿 A 退修後完成初次出刊。稿 B 聲明已發表，在有未回覆的必要意見時備份，移除來源目錄後於替代環境接續。兩稿須使用不同額度、逐稿金鑰及發表金鑰，互讀失敗。必要意見需有回覆並經審稿人結案，經獨立審查、編輯核准與作者簽署才出刊。
+2. 恢復後以 A 的合成地址和兩票評級跑 v2 模擬。B 即使勾選領取，仍不得建立稿費工作或登記標題，確認地址及模擬請領都應失敗。第三篇是簽發重試對照稿，保留在待分派狀態。
+3. 用復原前保留的出版公鑰及本機建置的閱讀器摘要核對公開鏡像。兩篇核准版本、作者同意、公開簽章與發行提交須相符。從鏡像獨立重建後，比對原文與離線包的解壓內容，核對離線包內附的原文包與校驗清單。任一項不符就停止交付。
+4. [交接目錄](local.md#雙稿驗收交接)只含 `report.json`、`library.bundle`、`source.zip`、`offline.zip`。報告固定標為 `tem-handoff-v1` 及 `local-synthetic`，記錄公開版本、測試結果、隱私限制及三份封裝的 SHA-256。另行保管報告摘要，接手時先核對摘要再核對封裝。報告與摘要一起遭替換時無法據此判斷真偽。
+
+封裝允許公開保存，報告為本機合成驗收紀錄，不放入閱讀站。這項演練不代表已通過跨組織匿名審查、正式異地復原或真實領款驗收。
