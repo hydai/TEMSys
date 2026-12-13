@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url'
 import { unzipSync } from 'fflate'
 import { DatabaseSync } from 'node:sqlite'
 import { Store } from '../packages/store.ts'
+import { recipientCheckpoint } from '../packages/recipients.ts'
 import { buildSite } from '../packages/publisher.ts'
 import { once } from 'node:events'
 import { setTimeout as wait } from 'node:timers/promises'
@@ -730,8 +731,10 @@ try {
   await simulation.waitFor()
   const recipient = author.locator('.digest').filter({ hasText: /^wallet:/ })
   const firstAddress = await recipient.innerText()
+  const shownCode = author.locator('code[aria-label="本次改址核對碼"]')
   async function saveReceipt(count: number) {
-    await visible(author, '已核對 ' + count + ' 次地址確認。請另存最新核對檔，勿公開分享。')
+    await visible(author, '核對檔與進度相符，共 ' + count + ' 次地址確認。')
+    const code = await shownCode.innerText()
     const saved = author.waitForEvent('download')
     await click(author, '下載改址核對檔')
     const path = join(tmp, 'receipt-' + count + '.json')
@@ -740,7 +743,9 @@ try {
     assert.deepEqual(Object.keys(receipt).sort(), ['count', 'digest', 'format', 'previous'])
     assert.equal(receipt.count, count)
     assert.match(receipt.digest, /^[a-f0-9]{64}$/)
-    return { path, receipt }
+    assert.equal(code, recipientCheckpoint(receipt))
+    assert.ok(!JSON.stringify(receipt).includes(code))
+    return { path, receipt, code }
   }
   const initialReceipt = await saveReceipt(1)
   const retryAddress = loseReply(author, 'recipient')
@@ -752,6 +757,7 @@ try {
   assert.deepEqual(retryAddress.commands[0], retryAddress.commands[1])
   const latest = await saveReceipt(2)
   assert.equal(latest.receipt.previous, initialReceipt.receipt.digest)
+  assert.notEqual(latest.code, initialReceipt.code)
   await author.reload()
   await recover(author, backup, '已出刊')
   const checkFile = author.getByLabel('載入改址核對檔')
@@ -767,6 +773,34 @@ try {
   await visible(author, '核對失敗，請檢查檔案、稿件與最新進度。')
   await checkFile.setInputFiles(latest.path)
   await visible(author, '下載改址核對檔')
+  await visible(author, '未比對另存的核對碼，無法排除兩份紀錄一起回退。')
+  assert.equal(await shownCode.count(), 0)
+  const checkpoint = author.getByLabel('另存的改址核對碼（選填）')
+  await checkpoint.fill(initialReceipt.code)
+  await click(author, '比對核對碼')
+  await visible(author, '改址核對碼不符。請確認核對檔與進度是否一起回到了舊版。')
+  assert.ok(await button(author, '更換合成地址').isDisabled())
+  assert.ok(await button(author, '下載改址核對檔').isDisabled())
+  await checkpoint.fill(latest.code)
+  await click(author, '比對核對碼')
+  await visible(author, '已與另存的改址核對碼比對，結果相符。')
+  assert.equal(sentFiles.length, 0)
+  author.off('request', observeReceipt)
+
+  await author.reload()
+  await recover(author, backup, '已出刊')
+  await checkpoint.waitFor()
+  author.on('request', observeReceipt)
+  await checkpoint.fill(initialReceipt.code)
+  await checkFile.setInputFiles(latest.path)
+  await visible(author, '改址核對碼不符。請確認核對檔與進度是否一起回到了舊版。')
+  assert.ok(await button(author, '更換合成地址').isDisabled())
+  assert.equal(await button(author, '下載改址核對檔').count(), 0)
+  await checkpoint.fill(latest.code)
+  await checkFile.setInputFiles(latest.path)
+  await visible(author, '已與另存的改址核對碼比對，結果相符。')
+  assert.equal(await shownCode.count(), 0)
+  assert.ok(await button(author, '更換合成地址').isEnabled())
   assert.equal(sentFiles.length, 0)
   // This time, obtain confirmation by reading progress instead of retrying.
   const lostChange = loseReply(author, 'recipient')
@@ -774,12 +808,18 @@ try {
   await visible(author, retryText)
   await click(author, '更新進度')
   const thirdReceipt = await saveReceipt(3)
+  assert.notEqual(thirdReceipt.code, latest.code)
+  assert.equal(await author.getByText('已與另存的改址核對碼比對，結果相符。').count(), 0)
   assert.equal(lostChange.commands.length, 1)
   assert.equal(thirdReceipt.receipt.previous, latest.receipt.digest)
   author.off('request', observeReceipt)
   assert.ok(
     sentFiles.every(
-      (body) => !body.includes(latest.receipt.digest) && !body.includes('tem-local-recipient-'),
+      (body) =>
+        !body.includes(latest.receipt.digest) &&
+        !body.includes('tem-local-recipient-') &&
+        !body.includes(initialReceipt.code) &&
+        !body.includes(latest.code),
     ),
   )
   await click(editor, '更新')

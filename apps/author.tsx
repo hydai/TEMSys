@@ -534,7 +534,7 @@ function Author() {
                 eligibility(row.revision) === '可模擬評級' &&
                 row.royaltyTitle && (
                   <RecipientHistory
-                    key={row.recipientHead?.digest}
+                    key={row.id}
                     row={row}
                     saved={recipients.saved[row.id]}
                     remember={recipients.remember}

@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import {
   advanceRecipient,
   checkReceipt,
+  recipientCheckpoint,
   recipientHead,
   verifyRecipientHistory,
 } from '../packages/recipients.ts'
@@ -21,6 +22,37 @@ const second = advanceRecipient(article, title, b, first)
 const saved = advanceRecipient(article, title, a, second)
 const history = { article, title, recipients: [a, b, a] }
 const current = { article, royaltyTitle: title, fixtureRecipient: a, recipientHead: recipientHead(saved) }
+const latestCode = 'rc1-2ef694eaf5a69a7f726dd5fa6381cee00e2ec39da8314ea6752e93ff857480c0'
+
+test('an independent checkpoint detects a jointly restored receipt and history with the same final address', () => {
+  const old = { ...current, recipientHead: recipientHead(first) }
+  const earlier = { ...history, recipients: [a] }
+  assert.deepEqual(checkReceipt(old, first), first)
+  assert.equal(verifyRecipientHistory(first, earlier), 1)
+  assert.equal(checkReceipt(old, first, latestCode), undefined)
+  assert.throws(() => verifyRecipientHistory(first, earlier, latestCode))
+  assert.deepEqual(checkReceipt(current, saved, latestCode), saved)
+  assert.equal(verifyRecipientHistory(saved, history, latestCode), 3)
+  assert.equal(recipientCheckpoint(saved), latestCode)
+  // Losing every independent reference to the latest state defeats this comparison.
+  assert.equal(verifyRecipientHistory(first, earlier, recipientCheckpoint(first)), 1)
+  const fork = advanceRecipient(article, title, a, advanceRecipient(article, title, c, first))
+  assert.equal(checkReceipt({ ...current, recipientHead: recipientHead(fork) }, fork, latestCode), undefined)
+  assert.throws(
+    () => verifyRecipientHistory(fork, { ...history, recipients: [a, c, a] }, latestCode),
+    /核對碼/,
+  )
+  for (const code of [
+    '',
+    latestCode.slice(0, -1),
+    latestCode.toUpperCase(),
+    saved.digest,
+    recipientCheckpoint(first),
+  ]) {
+    assert.equal(checkReceipt(current, saved, code), undefined)
+    assert.throws(() => verifyRecipientHistory(saved, history, code), /核對碼/)
+  }
+})
 
 test('the local file binds every address without disclosing an address, key, title or ID', () => {
   assert.deepEqual(saved, {
@@ -69,9 +101,10 @@ test('the local file binds every address without disclosing an address, key, tit
 test('only canonical registration and update events advance the independent receipt', () => {
   const blocks = new Map([[1, 'x']])
   for (const route of ['mail', 'admin'] as const) {
-    const approval = { article, title, route, receipt: saved }
+    const approval = { article, title, route, receipt: saved, checkpoint: latestCode }
     const events = (addresses: string[]) => simulationEvents(title, route, [20, 80], true, addresses)
     const valid = events(history.recipients)
+    assert.throws(() => reconcileRegistration(events([a]), blocks, { ...approval, receipt: first }), /核對碼/)
     const duplicate = valid.find((e) => e.type === 'update')!
     const orphan = { ...duplicate, hash: 'old', recipient: c }
     assert.equal(
@@ -101,6 +134,33 @@ test('offline verification reports only the matched count and never echoes input
   assert.equal(ok.status, 0)
   assert.deepEqual(JSON.parse(ok.stdout), { matched: true, count: 3 })
   assert.equal(run().status, 2)
+  const code = join(tmp, 'code.txt')
+  const verify = () => run(file, log, '--checkpoint', code)
+  assert.equal(run(file, log, '--checkpoint').status, 2)
+  assert.equal(run(file, log, '--other', code).status, 2)
+  assert.equal(verify().status, 1)
+  for (const invalid of [
+    '',
+    '   ',
+    'x'.repeat(257),
+    latestCode + '\n' + latestCode,
+    recipientCheckpoint(first),
+  ]) {
+    writeFileSync(code, invalid)
+    const result = verify()
+    assert.equal(result.status, 1)
+    assert.equal(result.stdout, '')
+    assert.doesNotMatch(result.stderr, /rc1-|code.txt|recipients-/)
+  }
+  writeFileSync(code, latestCode + '\r\n')
+  const matched = verify()
+  assert.equal(matched.status, 0)
+  assert.deepEqual(JSON.parse(matched.stdout), { matched: true, count: 3, checkpointMatched: true })
+  writeFileSync(file, JSON.stringify(first))
+  writeFileSync(log, JSON.stringify({ ...history, recipients: [a] }))
+  assert.equal(run(file, log).status, 0)
+  assert.equal(verify().status, 1)
+  writeFileSync(log, JSON.stringify(history))
   for (const bad of [
     JSON.stringify(first),
     'PRIVATE',

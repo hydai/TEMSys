@@ -9,7 +9,7 @@ import { keypair, sha, signed } from '../../packages/proofs.ts'
 import { buildSite, work } from '../../packages/publisher.ts'
 import { finishCredit, prepareCredit } from '../../packages/quota.ts'
 import { snapshot, snapshotIssuer } from '../../packages/recovery.ts'
-import { advanceRecipient } from '../../packages/recipients.ts'
+import { advanceRecipient, recipientCheckpoint } from '../../packages/recipients.ts'
 import { authorization, blank, canonical, policy, randomID, type Action } from '../../packages/shared.ts'
 import { secret, Store } from '../../packages/store.ts'
 import { pin, scratch } from './fixture.ts'
@@ -84,13 +84,19 @@ export async function capture(out: string) {
     const first = 'wallet:' + randomID()
     const next = 'wallet:' + randomID()
     let receipt
+    let earlier
     const addresses: string[] = []
     for (const address of [first, next, first]) {
       act(published, 'recipient', { address, previous: addresses.at(-1) ?? null })
       receipt = advanceRecipient(article, royaltyTitle!, address, receipt)
       addresses.push(address)
+      if (addresses.length === 1) {
+        const digest = await snapshot(db, join(out, 'first-recipient.tem'), editorialPass)
+        earlier = { receipt, digest }
+      }
     }
-    assert.ok(receipt)
+    assert.ok(receipt && earlier)
+    const checkpoint = recipientCheckpoint(receipt)
     act(inReview, 'submit', { invite: credits[1], draft: { ...draft, title: '待修訂合成稿' } })
     act(inReview, 'assign', { reviewers: ['reviewer'] }, session)
     act(
@@ -116,6 +122,8 @@ export async function capture(out: string) {
       challenge,
       published,
       receipt,
+      earlier,
+      checkpoint,
       addresses,
       inReview,
       spent: credits,

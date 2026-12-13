@@ -32,9 +32,20 @@ export function recipientHead({ count, digest }: RecipientReceipt): RecipientHea
   return { count, digest }
 }
 
+// Keep this code outside the receipt and the editorial backup. Its value is
+// useful only if the author saved it from an independently confirmed state.
+export function recipientCheckpoint(value: RecipientReceipt) {
+  const data = canonical(['tem-local-recipient-checkpoint-v1', receipt.parse(value)])
+  return 'rc1-' + hex(sha256(encode(data)))
+}
+
 // The last link also binds the displayed address. A digest copied from the
 // server alone cannot stand in for the author's independently retained file.
-export function checkReceipt(row: Current, value: unknown): RecipientReceipt | undefined {
+export function checkReceipt(
+  row: Current,
+  value: unknown,
+  checkpoint?: string,
+): RecipientReceipt | undefined {
   const saved = receipt.safeParse(value).data
   if (
     !saved ||
@@ -49,7 +60,9 @@ export function checkReceipt(row: Current, value: unknown): RecipientReceipt | u
     return
   const prior = saved.previous ? { count: saved.count - 1, digest: saved.previous } : undefined
   const expected = advanceRecipient(row.article, row.royaltyTitle, row.fixtureRecipient, prior)
-  if (expected.digest === saved.digest) return saved
+  if (expected.digest !== saved.digest) return
+  if (checkpoint !== undefined && recipientCheckpoint(saved) !== checkpoint) return
+  return saved
 }
 
 const history = z.strictObject({
@@ -62,11 +75,12 @@ const history = z.strictObject({
   recipients: z.array(fixtureAddress).min(1),
 })
 
-export function verifyRecipientHistory(value: unknown, input: unknown) {
+export function verifyRecipientHistory(value: unknown, input: unknown, checkpoint?: string) {
   const { article, title, recipients } = history.parse(input)
   const saved = receipt.parse(value)
   let last: RecipientReceipt | undefined
   for (const address of recipients) last = advanceRecipient(article, title, address, last)
   if (!last || canonical(saved) !== canonical(last)) throw Error('改址紀錄與核對檔不符')
+  if (checkpoint !== undefined && recipientCheckpoint(saved) !== checkpoint) throw Error('改址核對碼不符')
   return last.count
 }

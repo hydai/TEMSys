@@ -8,7 +8,12 @@ import { verifyIsolatedStore } from '../../packages/issuer.ts'
 import { git, here, work } from '../../packages/publisher.ts'
 import { finishCredit, prepareCredit, type Pending } from '../../packages/quota.ts'
 import { recover, recoverIssuer, resume, resumeIssuer } from '../../packages/recovery.ts'
-import { advanceRecipient, checkReceipt } from '../../packages/recipients.ts'
+import {
+  advanceRecipient,
+  checkReceipt,
+  recipientCheckpoint,
+  verifyRecipientHistory,
+} from '../../packages/recipients.ts'
 import { reconcileRegistration, simulationEvents } from '../../packages/royalty.ts'
 import { blank, randomID, type Row } from '../../packages/shared.ts'
 import { Store } from '../../packages/store.ts'
@@ -43,6 +48,29 @@ export async function rehearse(
     assert.throws(() => editorial(from('editorial'), { ...editorPoint, issuerId: '0'.repeat(64) }), /公鑰/)
     assert.ok(!existsSync(issuerPath) && !existsSync(editorPath))
 
+    // Pair the actual first registration snapshot with the matching old
+    // operator checkpoint and old author file. Leave that restore on hold.
+    const { earlier, checkpoint } = material
+    const archive = from('first-recipient')
+    assert.throws(() => editorial(archive), /最新處置/)
+    const oldPath = join(parent, 'before-change')
+    recover(oldPath, archive, archive + '.checkpoint', editorialPass, { issuerId, digest: earlier.digest })
+    const old = new Store(oldPath)
+    try {
+      assert.equal(old.get('restored'), 'hold')
+      const row = old.getPaper(published.id)!.row
+      const history = { article: row.article, title: row.royaltyTitle, recipients: [row.fixtureRecipient] }
+      assert.equal(row.fixtureRecipient, material.addresses.at(-1))
+      assert.deepEqual(checkReceipt(row, earlier.receipt), earlier.receipt)
+      assert.equal(verifyRecipientHistory(earlier.receipt, history), 1)
+      assert.equal(checkReceipt(row, earlier.receipt, checkpoint), undefined)
+      assert.throws(() => verifyRecipientHistory(earlier.receipt, history, checkpoint), /核對碼/)
+      // If the author's independent code also rolls back, the old set agrees.
+      assert.equal(verifyRecipientHistory(earlier.receipt, history, recipientCheckpoint(earlier.receipt)), 1)
+    } finally {
+      old.close()
+    }
+
     const start = performance.now()
     recoverIssuer(issuerPath, from('issuer'), signerPass, signerPoint)
     editorial(from('editorial'))
@@ -70,7 +98,12 @@ export async function rehearse(
         const files = unzipSync(readFileSync(join(editorPath, 'site', name)))
         for (const data of Object.values(files)) {
           const bytes = Buffer.from(data)
-          for (const marker of [...material.addresses, material.receipt.digest, material.receipt.previous!])
+          for (const marker of [
+            ...material.addresses,
+            material.receipt.digest,
+            material.receipt.previous!,
+            checkpoint,
+          ])
             assert.ok(!bytes.includes(marker), 'private recipient evidence in public archive')
         }
       }
@@ -117,7 +150,8 @@ export async function rehearse(
     const release = await read(published)
     assert.equal(release.status, 'Published')
     const { receipt, addresses } = material
-    assert.deepEqual(checkReceipt(release, receipt), receipt)
+    assert.deepEqual(checkReceipt(release, receipt, checkpoint), receipt)
+    assert.ok(!JSON.stringify(release).includes(checkpoint))
     assert.equal(checkReceipt(await read(inReview), receipt), undefined)
     const { article, royaltyTitle: title } = release
     assert.ok(title)
@@ -127,6 +161,7 @@ export async function rehearse(
         title,
         route: 'admin',
         receipt,
+        checkpoint,
       })
     assert.equal(compare(addresses).status, '模擬已領')
     assert.throws(() => compare([addresses[0]]), /核對檔/)
@@ -150,7 +185,8 @@ export async function rehearse(
     assert.equal(change.status, 200)
     const updated = await read(published)
     const fresh = advanceRecipient(article, title, address, receipt)
-    assert.deepEqual(checkReceipt(updated, fresh), fresh)
+    assert.equal(checkReceipt(updated, fresh, checkpoint), undefined)
+    assert.deepEqual(checkReceipt(updated, fresh, recipientCheckpoint(fresh)), fresh)
     assert.equal(checkReceipt(updated, receipt), undefined)
     const revision = await read(inReview)
     assert.equal(revision.status, 'ChangesRequested')
@@ -186,7 +222,7 @@ export async function rehearse(
     t.diagnostic(
       'Recovered both services and verified the mirror in ' +
         elapsed +
-        ' ms. Two old snapshots rejected, one interrupted issuance recovered, three total spends.',
+        ' ms. Detected a joint recipient rollback with a separately kept code. One interrupted issuance recovered, three total spends.',
     )
   } finally {
     t.after(() => rmSync(parent, { force: true, recursive: true }))

@@ -45,7 +45,7 @@ export type Event = {
 )
 type Case = { title: string; recipient: string; levels: number[]; claimed: boolean; revoked: boolean }
 type Approval = { title: string; route: 'admin' | 'mail' } & (
-  { recipients: readonly string[] } | { article: string; receipt: RecipientReceipt }
+  { recipients: readonly string[] } | { article: string; receipt: RecipientReceipt; checkpoint?: string }
 )
 
 function project(
@@ -131,11 +131,11 @@ function project(
   if (approval) {
     if (!recipients.length) throw Error('收款地址紀錄缺漏')
     if ('receipt' in approval)
-      verifyRecipientHistory(approval.receipt, {
-        article: approval.article,
-        title: expectedTitle,
-        recipients,
-      })
+      verifyRecipientHistory(
+        approval.receipt,
+        { article: approval.article, title: expectedTitle, recipients },
+        approval.checkpoint,
+      )
     else if (recipients.length !== approval.recipients.length) throw Error('收款地址紀錄缺漏')
   }
   return [...cases.values()].map((c) => ({
