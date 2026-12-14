@@ -704,13 +704,20 @@ th {
   padding: 8px 14px;
   border: 1px solid var(--line);
 }
-.diagram span {
-  display: inline-block;
-  border: 1px solid #408279;
-  padding: 6px 12px;
-  background: var(--wash);
-  border-radius: 6px;
-  margin: 5px;
+.diagram {
+  margin: 1em 0;
+  overflow-x: auto;
+}
+.diagram svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+}
+.diagram-note {
+  display: block;
+  color: var(--muted);
+  font-family: inherit;
 }
 .delta {
   white-space: pre-wrap;
@@ -807,6 +814,9 @@ hr {
   }
 }
 @media (max-width: 620px) {
+  .diagram svg {
+    max-width: none;
+  }
   :root {
     font-size: 14px;
   }

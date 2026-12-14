@@ -12,6 +12,7 @@ import python from 'shiki/langs/python.mjs'
 import json from 'shiki/langs/json.mjs'
 import bash from 'shiki/langs/bash.mjs'
 import type { Draft, Term } from './shared.ts'
+import { diagram } from './diagram.ts'
 
 const highlighter = await createHighlighterCore({
   themes: [theme],
@@ -23,21 +24,6 @@ const md: InstanceType<typeof MarkdownIt> = new MarkdownIt({
   linkify: false,
   maxNesting: 32,
   highlight(source, lang) {
-    if (lang === 'mermaid') {
-      const rows = source.trim().split(/\n/),
-        flow = rows.shift()
-      const edges = rows.map((line) => line.trim().match(/^([\p{L}0-9_ -]+)\s*-->\s*([\p{L}0-9_ -]+)$/u))
-      if (flow?.match(/^(flowchart|graph) (TD|LR)$/) && edges.length && edges.every(Boolean)) {
-        return (
-          '<pre class="diagram">' +
-          edges
-            .map((m) => '<span>' + escape(m![1]) + '</span> → <span>' + escape(m![2]) + '</span>')
-            .join('\n') +
-          '</pre>'
-        )
-      }
-      return '<pre>圖表語法尚未支援，顯示原始碼\n' + escape(source) + '</pre>'
-    }
     if (!lang || source.length > 20000 || !highlighter.getLoadedLanguages().includes(lang)) return ''
     return highlighter.codeToHtml(source, { lang, theme: 'github-light' })
   },
@@ -75,6 +61,21 @@ md.renderer.rules.link_open = (tokens, i, _o, ctx) => {
   return env.publicPath
     ? '<a rel="noreferrer noopener" href="' + escape(url) + '">'
     : '<a title="' + escape(url) + '">'
+}
+// Mermaid flowcharts become processor-generated SVG; anything else keeps its source with the reason.
+const fence = md.renderer.rules.fence!
+md.renderer.rules.fence = (tokens, i, options, env, renderer) => {
+  const t = tokens[i]
+  if (t.info.trim().split(/\s+/)[0] !== 'mermaid') return fence(tokens, i, options, env, renderer)
+  const out = diagram(t.content)
+  if ('svg' in out) return '<figure class="diagram">' + out.svg + '</figure>\n'
+  return (
+    '<pre class="diagram-source"><span class="diagram-note">圖表無法繪製：' +
+    escape(out.error) +
+    '，以下顯示原始碼</span>\n<code>' +
+    escape(t.content) +
+    '</code></pre>\n'
+  )
 }
 const wrappedBlocks = ['fence', 'code_block', 'math_block']
 // Assign anchors in the parse pipeline so md.render runs KaTeX's per-document cleanup.

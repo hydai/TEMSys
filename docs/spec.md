@@ -111,7 +111,7 @@
 
 ## S07 技術排版
 
-使用 CodeMirror 6 編輯原文，預覽與建置共用固定版本的 markdown-it 處理器。支援 GFM 表格、註腳、行內及區塊數學式、程式碼區塊、圖片替代文字、圖說與引用。使用 [KaTeX](https://katex.org/docs/security.html) 的受限設定、[Shiki](https://shiki.style/guide/install) 的語法高亮和本地字型。Mermaid 僅支援 `flowchart` 或 `graph` 的 TD、LR 單行節點箭頭，其他語法顯示原文及提示。
+使用 CodeMirror 6 編輯原文，預覽與建置共用固定版本的 markdown-it 處理器。支援 GFM 表格、註腳、行內及區塊數學式、程式碼區塊、圖片替代文字、圖說與引用。使用 [KaTeX](https://katex.org/docs/security.html) 的受限設定、[Shiki](https://shiki.style/guide/install) 的語法高亮和本地字型。Mermaid 支援 `flowchart` 及 `graph` 的四個方向、常用節點外框、`&` 與連續連線、實線、虛線、粗線、雙向箭頭及連線文字，由處理器直接產生不含腳本與連結的 SVG。`subgraph`、`click`、其他圖表類型、超過 80 個節點或 160 條連線時，顯示原文及無法繪製的行號與原因。樣式語句不影響結構，一律套用站方配色。
 
 禁用任意 HTML、MDX、腳本、外部嵌入與自動抓取網址。只開放處理器產生的標記、受限的網址及本稿圖片，限制檔案大小、像素與格式，檢查實際內容。未經驗證的 SVG 不可直接內嵌。建置時不可執行來稿中的程式碼或讀取私有網路。預覽、正式頁和錯誤提示都須測試不受信任輸入。
 
