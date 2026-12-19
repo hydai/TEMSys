@@ -3,7 +3,7 @@ import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypt
 import { mkdirSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { sha } from './proofs.ts'
-import { randomID, staffPassword, type Row, type Role, type Staff, type Term } from './shared.ts'
+import { randomID, roles, staffPassword, type Row, type Role, type Staff, type Term } from './shared.ts'
 export class Problem extends Error {
   status: number
   constructor(status: number, message: string) {
@@ -18,12 +18,27 @@ export const hidden = '找不到稿件'
 export const conflict = '稿件已更新，請重新整理並比較版本'
 export const secret = () => randomBytes(32).toString('base64url')
 export const hour = 3600000
-export type User = Staff & { digest: string; salt: string; passkey: string | null }
+export type User = Staff & {
+  digest: string | null
+  salt: string | null
+  passkey: string | null
+  github_id: number | null
+}
+// Names the system writes as actors or outbox destinations. `github` records
+// changes applied from team membership.
+export const reservedNames = ['author', 'system', 'publish', 'site', 'mirror', 'retract', 'github']
+export const staffName = /^[a-z][a-z0-9_-]{2,31}$/
 export class Store {
   db: DatabaseSync
   dir: string
   clock: () => number
   private operationKey: Buffer
+  // Roles that may use a local password or passkey. With GitHub teams enabled
+  // only the break-glass administrators stay local.
+  localRoles: readonly Role[] = roles
+  // Sessions of GitHub accounts end when membership has not been confirmed
+  // within this period. Unset when GitHub teams are disabled.
+  githubStaleMs?: number
   constructor(dir: string, clock = Date.now) {
     this.dir = dir
     this.clock = clock
@@ -33,7 +48,7 @@ export class Store {
       this.db.exec(
         `PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;`,
       )
-      if (this.one<{ user_version: number }>('PRAGMA user_version')!.user_version > 4)
+      if (this.one<{ user_version: number }>('PRAGMA user_version')!.user_version > 5)
         throw Error('資料庫版本過新')
       this.db.exec(`BEGIN IMMEDIATE;
  CREATE TABLE IF NOT EXISTS staff(name TEXT PRIMARY KEY,role TEXT NOT NULL,active INTEGER NOT NULL,digest TEXT,salt TEXT,passkey TEXT);
@@ -74,7 +89,16 @@ export class Store {
       }
       if (!this.one("SELECT 1 FROM pragma_table_info('staff') WHERE name='accountVersion'"))
         this.db.exec('ALTER TABLE staff ADD COLUMN accountVersion INTEGER NOT NULL DEFAULT 1')
-      this.db.exec('PRAGMA user_version=4; COMMIT;')
+      // v5: accounts whose role comes from GitHub team membership. `github_state`
+      // is member, removed or conflict. `held` is a local suspension that
+      // membership changes cannot lift.
+      if (!this.one("SELECT 1 FROM pragma_table_info('staff') WHERE name='github_id'"))
+        this.db.exec(`ALTER TABLE staff ADD COLUMN github_id INTEGER;
+ ALTER TABLE staff ADD COLUMN github_login TEXT;
+ ALTER TABLE staff ADD COLUMN github_state TEXT;
+ ALTER TABLE staff ADD COLUMN held INTEGER NOT NULL DEFAULT 0;
+ CREATE UNIQUE INDEX staff_github ON staff(github_id) WHERE github_id IS NOT NULL;`)
+      this.db.exec('PRAGMA user_version=5; COMMIT;')
     } catch (error) {
       if (this.db.isTransaction) this.db.exec('ROLLBACK')
       this.db.close()
@@ -112,12 +136,19 @@ export class Store {
   }
   manage(name: string, role: Role, password: string, active = true) {
     ensure(
-      /^[a-z][a-z0-9_-]{2,31}$/.test(name) &&
-        !['author', 'system', 'publish', 'site', 'mirror', 'retract'].includes(name) &&
+      staffName.test(name) &&
+        !reservedNames.includes(name) &&
+        !/^gh-[0-9]+$/.test(name) &&
         staffPassword.safeParse(password).success,
       '帳號或密碼格式不符',
       422,
     )
+    ensure(
+      !this.one('SELECT 1 FROM staff WHERE name=? AND github_id IS NOT NULL', name),
+      'GitHub 帳號不使用本機密碼',
+      409,
+    )
+    ensure(this.localRoles.includes(role), '啟用 GitHub 團隊後，本機帳號僅限管理員', 409)
     const salt = secret()
     const digest = scryptSync(password, salt, 32).toString('hex')
     this.run(
@@ -133,12 +164,25 @@ export class Store {
     this.run('DELETE FROM sessions WHERE name=?', name)
   }
   staff() {
-    return this.all<Staff & { accountVersion: number }>(
-      'SELECT name,role,active,accountVersion FROM staff ORDER BY name',
-    ).map((s) => ({
-      ...s,
-      active: !!s.active,
-    }))
+    return this.all<
+      Staff & {
+        accountVersion: number
+        github_login: string | null
+        github_state: string | null
+        held: number
+      }
+    >('SELECT name,role,active,accountVersion,github_login,github_state,held FROM staff ORDER BY name').map(
+      ({ github_login, github_state, held, ...s }) => ({
+        ...s,
+        active: !!s.active,
+        ...(github_login ? { github: github_login, githubState: github_state ?? '', held: !!held } : {}),
+      }),
+    )
+  }
+  // Local credentials apply only to local accounts in a role still allowed
+  // to sign in locally.
+  local(user: User | undefined): user is User & { digest: string; salt: string } {
+    return !!user && user.github_id === null && !!user.digest && this.localRoles.includes(user.role)
   }
   user(name: string) {
     return this.one<User>('SELECT * FROM staff WHERE name=? AND active=1', name)
@@ -162,25 +206,37 @@ export class Store {
     this.limit('staff:' + sha(name), 10, 60)
     const user = this.user(name)
     const pass = scryptSync(password, user?.salt ?? 'missing', 32)
-    ensure(user && timingSafeEqual(pass, Buffer.from(user.digest, 'hex')), '無效的工作人員憑證', 401)
+    ensure(
+      this.local(user) && timingSafeEqual(pass, Buffer.from(user.digest, 'hex')),
+      '無效的工作人員憑證',
+      401,
+    )
     return this.token(name)
   }
   session(token: string): Staff {
-    const s = this.one<Staff>(
-      'SELECT s.name,s.role,s.active FROM staff s JOIN sessions t ON s.name=t.name WHERE s.active=1 AND t.digest=? AND t.expires>?',
+    const s = this.one<Staff & { github_id: number | null }>(
+      'SELECT s.name,s.role,s.active,s.github_id FROM staff s JOIN sessions t ON s.name=t.name WHERE s.active=1 AND t.digest=? AND t.expires>?',
       sha(token),
       this.clock(),
     )
     ensure(s, '請重新登入', 401)
-    return { ...s, active: true }
+    if (s.github_id === null) ensure(this.localRoles.includes(s.role), '請改用 GitHub 登入', 401)
+    else
+      ensure(
+        this.githubStaleMs !== undefined &&
+          Number(this.get('github-synced') ?? 0) + this.githubStaleMs > this.clock(),
+        '暫時無法確認 GitHub 團隊，請稍後重新登入',
+        401,
+      )
+    return { name: s.name, role: s.role, active: true }
   }
   invite() {
     const v = secret()
     this.run('INSERT INTO invites VALUES (?)', sha(v))
     return v
   }
-  challenge(purpose: string, nonce: string = randomID()) {
-    const expires = this.clock() + 90000
+  challenge(purpose: string, nonce: string = randomID(), ttl = 90000) {
+    const expires = this.clock() + ttl
     this.run('DELETE FROM challenges WHERE expires<=?', this.clock())
     this.run('INSERT INTO challenges VALUES(?,?,?)', nonce, purpose, expires)
     return { expires, nonce }

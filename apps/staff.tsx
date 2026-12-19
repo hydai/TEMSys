@@ -11,6 +11,7 @@ import {
   ClipboardCheck,
   LogOut,
   ListChecks,
+  LogIn,
 } from 'lucide-react'
 import {
   statuses,
@@ -44,12 +45,35 @@ import {
 
 type Dashboard = {
   staff: Staff
-  people: (Staff & { accountVersion?: number })[]
+  people: (Staff & { accountVersion?: number; github?: string; githubState?: string; held?: boolean })[]
+  passkey?: boolean
+  github: { synced: number; error: { at: number; message: string } | null; orphaned: string[] } | null
   rows: (Row & { title: string; seq: number })[]
   terms: Term[]
   notifications: { id: string; message: string; due: number }[]
   reports: { k: string; state: string }[]
   audit: { at: number; actor: string; action: string; state: string }[]
+}
+const githubReasons: Record<string, string> = {
+  none: '此 GitHub 帳號不在任何 TEM 角色團隊',
+  conflict: '此 GitHub 帳號同時在多個角色團隊，請先調整團隊成員',
+  held: '帳號已由管理員停用',
+  denied: '已取消 GitHub 授權',
+  failed: 'GitHub 登入失敗，請重新嘗試',
+}
+// Claim the session the OAuth callback left in an HttpOnly cookie. The
+// shared post() omits cookies, so this call sends same-origin credentials.
+async function claimGitHub() {
+  const r = await fetch('/api/github/session', {
+    method: 'POST',
+    credentials: 'same-origin',
+    cache: 'no-store',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  })
+  const json = await r.json()
+  if (!r.ok || typeof json?.token !== 'string') throw Error(json?.error ?? githubReasons.failed)
+  return json.token as string
 }
 function Admin({ db, run, invite, busy }: { db: Dashboard; run: Run; invite: string; busy: boolean }) {
   const [name, setName] = useState(''),
@@ -57,15 +81,34 @@ function Admin({ db, run, invite, busy }: { db: Dashboard; run: Run; invite: str
     [accountVersion, selectVersion] = useState(0),
     [role, setRole] = useState<Staff['role']>('reviewer'),
     [active, enable] = useState(true)
+  const selected = db.people.find((p) => p.name === name)
   return (
     <div className="columns">
       <section className="card">
         <h2>帳號與權限</h2>
+        {db.github && (
+          <p>
+            <small>
+              GitHub 團隊同步：{db.github.synced ? date(db.github.synced) : '尚未同步'}
+              {db.github.error && ' · 最近失敗 ' + date(db.github.error.at) + ' ' + db.github.error.message}
+            </small>
+            {db.github.orphaned.length > 0 && (
+              <>
+                <br />
+                待移交（責任編輯已失去權限）：{db.github.orphaned.map((id) => id.slice(0, 8)).join('、')}
+              </>
+            )}
+          </p>
+        )}
         {db.people.map((s) => (
           <div key={s.name} className="accountline">
             <b>{s.name}</b>
             <small>
               {s.role} · {s.active ? '有效' : '停用'}
+              {s.github &&
+                ' · GitHub @' +
+                  s.github +
+                  (s.held ? ' · 管理員停用' : s.githubState !== 'member' ? ' · ' + s.githubState : '')}
             </small>
             <button
               disabled={busy || db.staff.name === s.name}
@@ -109,8 +152,12 @@ function Admin({ db, run, invite, busy }: { db: Dashboard; run: Run; invite: str
                 placeholder="英文字母開頭，3 到 32 字元"
               />
             </Field>
-            <Field label="角色">
-              <select value={role} onChange={(e) => setRole(e.target.value as Staff['role'])}>
+            <Field label="角色" hint={selected?.github ? '由 GitHub 團隊決定' : undefined}>
+              <select
+                value={role}
+                disabled={!!selected?.github}
+                onChange={(e) => setRole(e.target.value as Staff['role'])}
+              >
                 {roles.map((r) => (
                   <option key={r}>{r}</option>
                 ))}
@@ -118,6 +165,7 @@ function Admin({ db, run, invite, busy }: { db: Dashboard; run: Run; invite: str
             </Field>
             <Field label="新密碼" hint="新增或復原時填寫。更改密碼會撤銷通行密鑰。">
               <input
+                disabled={!!selected?.github}
                 minLength={12}
                 maxLength={128}
                 type="password"
@@ -498,8 +546,18 @@ function Desk() {
       setNotice((notice) => (notice || '操作已完成') + '。讀取進度失敗，請按「更新」重試。')
     }
   }
+  const [github, setGithub] = useState(false)
   useEffect(() => {
-    if (token) task(() => refresh(token))
+    fetch('/api/github', { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((v) => setGithub(v?.enabled === true))
+      .catch(() => {})
+    const reason = new URLSearchParams(location.search).get('github')
+    if (reason) {
+      history.replaceState(null, '', '/')
+      if (reason === 'ok') task(async () => login(await claimGitHub()))
+      else task(async () => Promise.reject(Error(githubReasons[reason] ?? githubReasons.failed)))
+    } else if (token) task(() => refresh(token))
   }, [])
   const login = async (t: string) => {
     await refresh(t)
@@ -627,6 +685,14 @@ function Desk() {
             <button type="button" className="wide" onClick={() => key()}>
               <KeyRound /> 使用通行密鑰
             </button>
+            {github && (
+              <>
+                <small>編輯與審稿人以 GitHub 團隊登入，本機密碼僅供管理員。</small>
+                <button type="button" className="wide" onClick={() => location.assign('/auth/github')}>
+                  <LogIn /> 以 GitHub 登入
+                </button>
+              </>
+            )}
           </form>
         </div>
       </Shell>
@@ -640,10 +706,14 @@ function Desk() {
       staff
       tools={
         <>
-          <button className="quiet" title="設定通行密鑰" onClick={() => key(true)}>
-            <KeyRound />
-            {db.staff.name}
-          </button>
+          {db.passkey ? (
+            <button className="quiet" title="設定通行密鑰" onClick={() => key(true)}>
+              <KeyRound />
+              {db.staff.name}
+            </button>
+          ) : (
+            <span className="quiet">{db.staff.name}</span>
+          )}
           <button
             disabled={busy}
             onClick={() =>

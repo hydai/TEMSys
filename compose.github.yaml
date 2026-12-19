@@ -1,0 +1,26 @@
+# Optional GitHub team sign-in for staff (D11). Combine with the base file:
+#   docker compose -f compose.yaml -f compose.github.yaml up --build --wait -d
+# The jobs service gains a network with outbound access so it can poll team
+# membership. The web service already has one through its port bridge.
+x-github: &github
+  TEM_GITHUB_ORG: ${TEM_GITHUB_ORG:?set TEM_GITHUB_ORG}
+  TEM_GITHUB_CLIENT_ID: ${TEM_GITHUB_CLIENT_ID:?set TEM_GITHUB_CLIENT_ID}
+  TEM_GITHUB_CLIENT_SECRET_FILE: /run/secrets/github_client_secret
+  TEM_GITHUB_PRIVATE_KEY_FILE: /run/secrets/github_app_key
+  TEM_GITHUB_TEAMS: ${TEM_GITHUB_TEAMS:-admin:tem-admins,editor:tem-editors,reviewer:tem-reviewers}
+  TEM_GITHUB_SYNC_SECONDS: ${TEM_GITHUB_SYNC_SECONDS:-300}
+services:
+  web:
+    environment: *github
+    secrets: [github_client_secret, github_app_key]
+  jobs:
+    environment: *github
+    secrets: [github_client_secret, github_app_key]
+    networks: [isolated, github_egress]
+networks:
+  github_egress: {}
+secrets:
+  github_client_secret:
+    file: ${TEM_GITHUB_CLIENT_SECRET_PATH:?set TEM_GITHUB_CLIENT_SECRET_PATH}
+  github_app_key:
+    file: ${TEM_GITHUB_PRIVATE_KEY_PATH:?set TEM_GITHUB_PRIVATE_KEY_PATH}

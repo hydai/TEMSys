@@ -21,7 +21,12 @@ export async function passkey(db: Store, token: string, origin: string, data: un
   const user = db.user(name),
     enroll = action === 'enroll'
   db.limit('passkey', 60, 60)
-  ensure(user && (enroll ? db.session(token).name === name : user.passkey), '請確認帳號與通行密鑰', 401)
+  // GitHub accounts sign in through GitHub only, so membership is checked.
+  ensure(
+    db.local(user) && (enroll ? db.session(token).name === name : user.passkey),
+    '請確認帳號與通行密鑰',
+    401,
+  )
   const purpose = action + '/' + name + '/' + user.salt
   const stored = user.passkey ? JSON.parse(user.passkey) : null
   if (!challenge) {
