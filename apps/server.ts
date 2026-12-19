@@ -72,6 +72,15 @@ function poll() {
   }
 }
 const base = Number(process.env.PORT ?? 4173)
+// Public origin of the editorial room behind a TLS proxy, for example
+// https://desk.example.org. The proxy must forward the original Host header.
+// GitHub callbacks, passkeys, cookies and the POST origin check use it.
+const staffOrigin = process.env.TEM_STAFF_ORIGIN ? new URL(process.env.TEM_STAFF_ORIGIN).origin : undefined
+ensure(
+  !staffOrigin || staffOrigin === process.env.TEM_STAFF_ORIGIN?.replace(/\/$/, ''),
+  'TEM_STAFF_ORIGIN 只能包含協定、主機與連接埠',
+)
+ensure(!staffOrigin || /^https?:/.test(staffOrigin), 'TEM_STAFF_ORIGIN 須為 http 或 https')
 ensure(db.get('restored') !== 'hold', '復原核對尚未完成')
 ensure(!db.get('isolated-role'), '隔離復原資料不可用於合併服務')
 if (process.env.TEM_JOB_MODE === 'worker') {
@@ -97,9 +106,12 @@ if (process.env.TEM_JOB_MODE === 'worker') {
   for (const [offset, mode] of ['author', 'staff', 'reader'].entries()) {
     const app = new Hono()
     const port = base + offset
+    const external = mode === 'staff' && staffOrigin ? new URL(staffOrigin).host : undefined
+    const originOf = (host: string | undefined) =>
+      external && host === external ? staffOrigin! : 'http://' + host
     app.use('*', async (c, next) => {
       const host = c.req.header('host') ?? ''
-      ensure(['127.0.0.1:' + port, 'localhost:' + port].includes(host), '限本機連線')
+      ensure(['127.0.0.1:' + port, 'localhost:' + port, external].includes(host), '限本機連線')
       c.header('X-Content-Type-Options', 'nosniff')
       c.header('X-Frame-Options', 'DENY')
       c.header('Referrer-Policy', 'no-referrer')
@@ -110,7 +122,7 @@ if (process.env.TEM_JOB_MODE === 'worker') {
       )
       if (c.req.method === 'POST') {
         ensure(
-          c.req.header('content-type') === 'application/json' && c.req.header('origin') === 'http://' + host,
+          c.req.header('content-type') === 'application/json' && c.req.header('origin') === originOf(host),
         )
       }
       await next()
@@ -120,7 +132,7 @@ if (process.env.TEM_JOB_MODE === 'worker') {
     app.get('/health', (c) => c.json({ ready: true, scope: 'local', mode }))
     if (mode === 'author') app.route('/', authorApi(db, 'both'))
     if (mode === 'staff') {
-      githubRoutes(app, db, gh)
+      githubRoutes(app, db, gh, originOf)
       app.post('/api/login', async (c) => {
         const { name, password } = z
           .strictObject({ name: z.string().max(32), password: staffPassword })
@@ -132,7 +144,7 @@ if (process.env.TEM_JOB_MODE === 'worker') {
           await passkey(
             db,
             c.req.header('x-tem-token') ?? '',
-            'http://' + c.req.header('host'),
+            originOf(c.req.header('host')),
             await c.req.json(),
           ),
         ),

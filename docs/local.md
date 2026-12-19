@@ -147,6 +147,8 @@ npm run demo
 
 設定 GitHub 後 `demo` 只建立 `keeper`、`steward` 兩個本地管理員，`account` 指令也只接受 `admin`。編輯與審稿人在[編輯室](http://localhost:4174/)按「以 GitHub 登入」。管理頁顯示最近一次同步時間、失敗原因，以及責任編輯已失去權限、待移交的稿件。
 
+編輯室若放在 TLS 反向代理之後，設定 `TEM_STAFF_ORIGIN=https://desk.example.org`，並在 GitHub App 加上 `https://desk.example.org/auth/github/callback`。代理須轉送原始 `Host` 標頭。GitHub 回呼、通行密鑰、POST 來源檢查與 Cookie 都改用這個來源，HTTPS 時 Cookie 加上 `Secure`。值只能包含協定、主機與連接埠，否則服務不會啟動。其他主機名稱仍會被拒絕。
+
 Docker Compose 另需檔案路徑：`TEM_GITHUB_CLIENT_SECRET_PATH`、`TEM_GITHUB_PRIVATE_KEY_PATH`，再執行 `docker compose -f compose.yaml -f compose.github.yaml up --build --wait -d`。容器以 `node` 使用者讀取這兩個檔案。這份覆寫讓 `jobs` 連到外部網路以輪詢 GitHub。
 
 

@@ -2,12 +2,14 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { createVerify, generateKeyPairSync } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { Hono } from 'hono'
 import { Store } from '../packages/store.ts'
 import { GitHub, githubStatus, pkce, syncRoster, type GitHubConfig } from '../packages/github.ts'
 import { staffAction, writerAction, overview } from '../packages/editorial.ts'
+import { buildSite } from '../packages/publisher.ts'
+import { recover, snapshot } from '../packages/recovery.ts'
 import { passkey } from '../packages/passkey.ts'
 import { redeem } from '../packages/quota.ts'
 import { publicIssuer, issue } from '../packages/issuer.ts'
@@ -26,7 +28,7 @@ async function mockGitHub(t: test.TestContext, publicKey: string) {
   const teams: Record<string, Person[]> = { 'tem-admins': [], 'tem-editors': [], 'tem-reviewers': [] }
   const codes = new Map<string, { user: Person; challenge: string }>()
   const tokens = new Map<string, Person>()
-  const state = { down: false, calls: 0 }
+  const state = { down: false, calls: 0, redirect: 'http://' + host + '/auth/github/callback' }
   const appJwt = (auth = '') => {
     const [h, p, s] = auth.replace(/^Bearer /, '').split('.')
     if (!s) return false
@@ -62,7 +64,7 @@ async function mockGitHub(t: test.TestContext, publicKey: string) {
         !grant ||
         b.client_id !== 'Iv1.test' ||
         b.client_secret !== 'client-secret' ||
-        b.redirect_uri !== 'http://' + host + '/auth/github/callback' ||
+        b.redirect_uri !== state.redirect ||
         pkce(b.code_verifier) !== grant.challenge
       )
         return send(200, { error: 'bad_verification_code' })
@@ -80,7 +82,8 @@ async function mockGitHub(t: test.TestContext, publicKey: string) {
   return { base: 'http://127.0.0.1:' + port, teams, codes, state }
 }
 
-async function fixture(t: test.TestContext) {
+// `publicOrigin` stands for the editorial room behind a TLS proxy.
+async function fixture(t: test.TestContext, publicOrigin?: string) {
   const { publicKey, privateKey } = generateKeyPairSync('rsa', {
     modulusLength: 2048,
     publicKeyEncoding: { type: 'spki', format: 'pem' },
@@ -112,7 +115,9 @@ async function fixture(t: test.TestContext) {
   const gh = new GitHub(config, () => now)
   const app = new Hono()
   app.onError(apiError)
-  githubRoutes(app, db, gh)
+  const site = publicOrigin ? new URL(publicOrigin).host : host
+  if (publicOrigin) github.state.redirect = publicOrigin + '/auth/github/callback'
+  githubRoutes(app, db, gh, publicOrigin ? () => publicOrigin : undefined)
   const cookies = (r: Response) =>
     r.headers
       .getSetCookie()
@@ -122,7 +127,7 @@ async function fixture(t: test.TestContext) {
   // Walk the browser through GitHub and back. Returns the callback result
   // and, on success, the claimed session token.
   async function signIn(user: Person, tamper: { state?: string; cookie?: string } = {}) {
-    const start = await app.request('/auth/github', { headers: { host } })
+    const start = await app.request('/auth/github', { headers: { host: site } })
     assert.equal(start.status, 302)
     const target = new URL(start.headers.get('location')!)
     assert.equal(target.origin + target.pathname, github.base + '/login/oauth/authorize')
@@ -130,20 +135,25 @@ async function fixture(t: test.TestContext) {
     github.codes.set(code, { user, challenge: target.searchParams.get('code_challenge')! })
     const q = new URLSearchParams({ state: tamper.state ?? target.searchParams.get('state')!, code })
     const verifier = tamper.cookie ?? cookies(start)
-    const back = await app.request('/auth/github/callback?' + q, { headers: { host, cookie: verifier } })
-    const reason = new URL(back.headers.get('location')!, 'http://' + host).searchParams.get('github')
+    const back = await app.request('/auth/github/callback?' + q, {
+      headers: { host: site, cookie: verifier },
+    })
+    const reason = new URL(back.headers.get('location')!, 'http://' + site).searchParams.get('github')
     if (reason !== 'ok') return { reason, replay: () => Promise.resolve(reason) }
     const claim = await app.request('/api/github/session', {
       method: 'POST',
-      headers: { host, cookie: cookies(back), 'content-type': 'application/json' },
+      headers: { host: site, cookie: cookies(back), 'content-type': 'application/json' },
     })
     const replay = async () => {
-      const again = await app.request('/auth/github/callback?' + q, { headers: { host, cookie: verifier } })
-      return new URL(again.headers.get('location')!, 'http://' + host).searchParams.get('github')
+      const again = await app.request('/auth/github/callback?' + q, {
+        headers: { host: site, cookie: verifier },
+      })
+      return new URL(again.headers.get('location')!, 'http://' + site).searchParams.get('github')
     }
     return { reason, token: ((await claim.json()) as { token: string }).token, replay }
   }
   return {
+    site,
     db,
     gh,
     app,
@@ -357,5 +367,62 @@ test('local accounts are limited to administrators while GitHub teams are enable
   assert.throws(
     () => admin({ name: 'alice', role: 'editor', active: true, accountVersion: version() }),
     /不在單一 GitHub 團隊/,
+  )
+})
+
+test('behind a TLS proxy the callback uses the public origin and cookies are Secure', async (t) => {
+  const { db, app, site, github, signIn } = await fixture(t, 'https://desk.example.org')
+  github.teams['tem-editors'].push(alice)
+  const start = await app.request('/auth/github', { headers: { host: site } })
+  const target = new URL(start.headers.get('location')!)
+  assert.equal(target.searchParams.get('redirect_uri'), 'https://desk.example.org/auth/github/callback')
+  assert.match(start.headers.getSetCookie()[0], /; Secure/)
+  const ok = await signIn(alice)
+  assert.equal(ok.reason, 'ok')
+  assert.equal(db.session(ok.token!).name, 'alice')
+})
+
+test('a GitHub membership or suspension change during a backup invalidates it', async (t) => {
+  const { db, github, signIn } = await fixture(t)
+  buildSite(db)
+  github.teams['tem-editors'].push(alice)
+  await signIn(alice)
+  const operator = new Store(db.dir, db.clock)
+  t.after(() => operator.close())
+  const pass = 'test only recovery secret'
+  const path = join(db.dir, '..', 'snapshot.tem')
+  const all = db.all.bind(db)
+  // Columns that only GitHub accounts use, changed from another process after
+  // the SQLite copy and before the final checkpoint.
+  for (const change of ["github_state='removed'", 'held=1']) {
+    db.all = (sql, ...args) => {
+      if (
+        sql.includes('FROM staff ORDER BY name') &&
+        readdirSync(db.dir).some((n) => n.startsWith('backup-') && existsSync(join(db.dir, n, 'history')))
+      ) {
+        db.all = all
+        operator.run('UPDATE staff SET ' + change + " WHERE name='alice'")
+      }
+      return all(sql, ...args)
+    }
+    await assert.rejects(snapshot(db, path, pass), /資料異動/)
+    assert.ok(!existsSync(path))
+  }
+  await snapshot(db, path, pass)
+  const target = join(db.dir, '..', 'restored')
+  recover(target, path, path + '.checkpoint', pass)
+  const restored = new Store(target)
+  t.after(() => restored.close())
+  assert.deepEqual(
+    restored.staff().find((s) => s.name === 'alice'),
+    {
+      name: 'alice',
+      role: 'editor',
+      active: true,
+      accountVersion: 1,
+      github: 'Alice',
+      githubState: 'removed',
+      held: true,
+    },
   )
 })

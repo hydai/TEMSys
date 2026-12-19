@@ -108,11 +108,11 @@ A 是未發表、含圖片、兩處重複選文、程式碼和數學式的新稿
 
 每次通過格式及公鑰檢查的簽發請求先刪除過期紀錄。無新請求時資料可能留在磁碟上，重送時仍須重新查核時限。非空的重試表依摘要排序納入[備份檢查點](../packages/recovery.ts)。空表沿用舊指紋格式。還原不延長期限，操作者仍須防止整份資料庫和獨立檢查點一起回滾。
 
-[GitHub 模組](../packages/github.ts)以 App 私鑰簽 RS256 JWT 取得安裝權杖，分頁讀取三個團隊。`applyRoster` 在寫入交易內比對所有 GitHub 帳號，角色或啟用狀態改變時呼叫與管理員共用的 `changeAccount`，以強制模式套用。[路由](../apps/github.ts)處理 OAuth 及權杖交接。服務與 `manage` CLI 在設定 GitHub 後把 `localRoles` 限為 `admin`。
+[GitHub 模組](../packages/github.ts)以 App 私鑰簽 RS256 JWT 取得安裝權杖，分頁讀取三個團隊。`applyRoster` 在寫入交易內比對所有 GitHub 帳號，角色或啟用狀態改變時呼叫與管理員共用的 `changeAccount`，以強制模式套用。[路由](../apps/github.ts)處理 OAuth 及權杖交接。`TEM_STAFF_ORIGIN` 指定代理後的公開來源，編輯室只額外接受該主機，回呼、通行密鑰與 POST 來源檢查都用它，HTTPS 時 Cookie 帶 `Secure`。備份檢查點另含 GitHub 帳號的 `github_id`、`github_state` 與 `held`，本地帳號維持舊格式，舊檢查點仍可比對。服務與 `manage` CLI 在設定 GitHub 後把 `localRoles` 限為 `admin`。
 
 **T01**　A 的證明讀不到 B，重播與過期挑戰失敗。撤銷指派後舊分頁不能下載附件。輪替後舊金鑰失效，遺失金鑰不能用一般信箱取回。在同一分頁測試手動登出與寫入時收到空白 401 回應，重新登入後看不到先前查詢及稿費試算。另測更換合成地址後舊結果消失。以兩個管理員分頁測試停權後用舊表單重設密碼或改派角色，兩者都應回傳 409，帳號維持停用。
 
-[GitHub 測試](../tests/github.test.ts)以本機假 GitHub 核對 JWT、安裝權杖、OAuth 用戶端及 PKCE。涵蓋改名後保留本地名稱、非成員、多團隊、偽造 state、缺少 Cookie、重放授權碼、移出團隊撤銷工作階段與審稿票、換團隊產生待移交稿件、同步失敗不改帳號但逾期暫停 GitHub 工作階段，以及本地帳號限管理員、停用不受同步影響。
+[GitHub 測試](../tests/github.test.ts)以本機假 GitHub 核對 JWT、安裝權杖、OAuth 用戶端及 PKCE。涵蓋改名後保留本地名稱、非成員、多團隊、偽造 state、缺少 Cookie、重放授權碼、移出團隊撤銷工作階段與審稿票、換團隊產生待移交稿件、同步失敗不改帳號但逾期暫停 GitHub 工作階段，本地帳號限管理員、停用不受同步影響，以及代理後的 HTTPS 回呼與 `Secure` Cookie。備份期間另一行程變更團隊狀態或停用旗標時，備份失敗。
 
 另跑[額度測試](../tests/credits.test.ts)。兩條連線重送同一請求須取得相同結果，兩種盲化值競爭只准一方。強制寫入失敗時邀請碼仍有效。核對期限前一毫秒、到期瞬間、簽發前及簽發中換公鑰均不消耗邀請碼、備份還原與重複扣用。
 

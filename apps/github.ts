@@ -12,10 +12,18 @@ const authorizeMs = 600_000
 // Staff sign in with GitHub. The browser goes to GitHub and back, then the
 // page claims its session with a same-origin POST so the token stays out of
 // URLs and history. Cookies are scoped to the paths that read them.
-export function githubRoutes(app: Hono, db: Store, gh: GitHub | undefined) {
+// `origin` maps the request host to the origin the browser sees, which is
+// the public HTTPS origin behind a TLS proxy.
+export function githubRoutes(
+  app: Hono,
+  db: Store,
+  gh: GitHub | undefined,
+  origin: (host: string | undefined) => string = (host) => 'http://' + host,
+) {
   app.get('/api/github', (c) => c.json({ enabled: !!gh }))
   if (!gh) return
-  const origin = (host: string | undefined) => 'http://' + host
+  // Cookies over HTTPS must never be sent back over plain HTTP.
+  const secure = (host: string | undefined) => origin(host).startsWith('https:')
   const back = (reason: 'ok' | Refusal | 'denied') => '/?github=' + reason
   app.get('/auth/github', (c) => {
     db.limit('github', 30, 60)
@@ -24,6 +32,7 @@ export function githubRoutes(app: Hono, db: Store, gh: GitHub | undefined) {
     setCookie(c, verifierCookie, verifier, {
       path: '/auth/github',
       httpOnly: true,
+      secure: secure(c.req.header('host')),
       sameSite: 'Lax',
       maxAge: authorizeMs / 1000,
     })
@@ -50,6 +59,7 @@ export function githubRoutes(app: Hono, db: Store, gh: GitHub | undefined) {
     setCookie(c, sessionCookie, handoff(db, result.name), {
       path: '/api/github',
       httpOnly: true,
+      secure: secure(c.req.header('host')),
       sameSite: 'Lax',
       maxAge: 90,
     })
