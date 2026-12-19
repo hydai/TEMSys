@@ -45,7 +45,13 @@ import {
 
 type Dashboard = {
   staff: Staff
-  people: (Staff & { accountVersion?: number; github?: string; githubState?: string; held?: boolean })[]
+  people: (Staff & {
+    usable?: boolean
+    accountVersion?: number
+    github?: string
+    githubState?: string
+    held?: boolean
+  })[]
   passkey?: boolean
   github: { synced: number; error: { at: number; message: string } | null; orphaned: string[] } | null
   rows: (Row & { title: string; seq: number })[]
@@ -189,8 +195,15 @@ function Admin({ db, run, invite, busy }: { db: Dashboard; run: Run; invite: str
               value={r.editor}
               onChange={(e) => run('transfer', { row: r, to: e.target.value })}
             >
+              {/* Keep an editor who lost access visible, so choosing any
+                  usable editor is a change. */}
+              {!db.people.some((a) => a.usable && a.role === 'editor' && a.name === r.editor) && (
+                <option value={r.editor} disabled>
+                  {r.editor}（待移交）
+                </option>
+              )}
               {db.people
-                .filter((a) => a.active && a.role === 'editor')
+                .filter((a) => a.usable && a.role === 'editor')
                 .map((s) => (
                   <option key={s.name}>{s.name}</option>
                 ))}
@@ -275,7 +288,7 @@ function Decisions({
   const eligible = eligibility(r.revision) === '可模擬評級'
   const canAssign = ['Submitted', 'Delayed', 'Revised', 'InReview', 'ChangesRequested'].includes(s)
   const reviewersAvailable = db.people.filter(
-    (p) => p.role === 'reviewer' && p.active && (canAssign || r.reviewers.includes(p.name)),
+    (p) => p.role === 'reviewer' && p.active && (r.reviewers.includes(p.name) || (canAssign && p.usable)),
   )
   const removed = r.reviewers.filter((name) => !reviewers.includes(name))
   const removing = !canAssign || (!reviewers.length && removed.length > 0)

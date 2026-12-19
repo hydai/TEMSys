@@ -184,6 +184,12 @@ export class Store {
   local(user: User | undefined): user is User & { digest: string; salt: string } {
     return !!user && user.github_id === null && !!user.digest && this.localRoles.includes(user.role)
   }
+  // An active account in this role that can still sign in. Local editors and
+  // reviewers left from before GitHub teams were enabled cannot.
+  usable(name: string, role: Role) {
+    const u = this.user(name)
+    return !!u && u.role === role && (u.github_id !== null || this.localRoles.includes(u.role))
+  }
   user(name: string) {
     return this.one<User>('SELECT * FROM staff WHERE name=? AND active=1', name)
   }

@@ -1,5 +1,6 @@
 import { serve } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
+import { getConnInfo } from '@hono/node-server/conninfo'
 import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { resolve } from 'node:path'
@@ -132,7 +133,13 @@ if (process.env.TEM_JOB_MODE === 'worker') {
     app.get('/health', (c) => c.json({ ready: true, scope: 'local', mode }))
     if (mode === 'author') app.route('/', authorApi(db, 'both'))
     if (mode === 'staff') {
-      githubRoutes(app, db, gh, originOf)
+      githubRoutes(app, db, gh, originOf, (c) => {
+        // Behind the proxy every connection comes from it. Use the address the
+        // proxy appended last, which a client cannot forge.
+        const forwarded = c.req.header('x-forwarded-for')?.split(',').at(-1)?.trim()
+        if (external && c.req.header('host') === external && forwarded) return forwarded
+        return getConnInfo(c).remote.address ?? 'unknown'
+      })
       app.post('/api/login', async (c) => {
         const { name, password } = z
           .strictObject({ name: z.string().max(32), password: staffPassword })

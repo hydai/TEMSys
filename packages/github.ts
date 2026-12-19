@@ -274,8 +274,7 @@ export function githubStatus(db: Store) {
     orphaned: db
       .papers()
       .filter(
-        (r) =>
-          !['Rejected', 'Withdrawn', 'Retracted'].includes(r.status) && db.user(r.editor)?.role !== 'editor',
+        (r) => !['Rejected', 'Withdrawn', 'Retracted'].includes(r.status) && !db.usable(r.editor, 'editor'),
       )
       .map((r) => r.id),
   }

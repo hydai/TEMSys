@@ -117,7 +117,13 @@ async function fixture(t: test.TestContext, publicOrigin?: string) {
   app.onError(apiError)
   const site = publicOrigin ? new URL(publicOrigin).host : host
   if (publicOrigin) github.state.redirect = publicOrigin + '/auth/github/callback'
-  githubRoutes(app, db, gh, publicOrigin ? () => publicOrigin : undefined)
+  githubRoutes(
+    app,
+    db,
+    gh,
+    publicOrigin ? () => publicOrigin : undefined,
+    (c) => c.req.header('x-test-client') ?? 'local',
+  )
   const cookies = (r: Response) =>
     r.headers
       .getSetCookie()
@@ -194,6 +200,7 @@ test('GitHub login gives one team one role and keeps the local name after a rena
       role: 'editor',
       active: true,
       accountVersion: 1,
+      usable: true,
       github: 'alice-renamed',
       githubState: 'member',
       held: false,
@@ -239,7 +246,13 @@ test('team changes revoke sessions and assignments at the next sync', async (t) 
     erin: (await signIn(erin)).token!,
     keeper: db.login('keeper', 'local-test-only'),
   }
-  // One anonymous submission, assigned to the first active editor.
+  // Local accounts from before GitHub teams were enabled. They cannot sign
+  // in, so they must not take papers or count as reviewers either.
+  db.localRoles = ['admin', 'editor', 'reviewer']
+  db.manage('aaa-legacy', 'editor', 'local-test-only')
+  db.manage('aaa-oldrev', 'reviewer', 'local-test-only')
+  db.localRoles = ['admin']
+  // One anonymous submission, assigned to the first usable editor.
   const author = keypair(),
     id = randomID()
   const credit = await redeem(db.invite(), publicIssuer(db), (request) => issue(db, request))
@@ -286,11 +299,22 @@ test('team changes revoke sessions and assignments at the next sync', async (t) 
   assert.throws(() => db.session(tokens.alice), /請重新登入/)
   assert.equal(db.user('alice')?.role, 'reviewer')
   assert.deepEqual(githubStatus(db).orphaned, [id])
+  assert.throws(() => staffAction(db, tokens.keeper, action('transfer', { to: 'aaa-legacy' })))
+  assert.deepEqual(githubStatus(db).orphaned, [id])
+  const people = overview(db, db.session(tokens.keeper)).people
+  assert.deepEqual(
+    people.filter((p) => p.usable && p.role === 'editor').map((p) => p.name),
+    ['erin'],
+  )
   const reviewer = (await signIn(alice)).token!
   assert.equal(db.session(reviewer).role, 'reviewer')
   assert.throws(() => staffAction(db, reviewer, action('assign', { reviewers: ['alice'] })), /找不到稿件/)
   staffAction(db, tokens.keeper, action('transfer', { to: 'erin' }))
   assert.deepEqual(githubStatus(db).orphaned, [])
+  assert.throws(
+    () => staffAction(db, tokens.erin, action('assign', { reviewers: ['aaa-oldrev'] })),
+    /獨立審稿人/,
+  )
   staffAction(db, tokens.erin, action('assign', { reviewers: ['alice'] }))
 
   // Added back: the account works again but earlier assignments are not restored.
@@ -425,4 +449,13 @@ test('a GitHub membership or suspension change during a backup invalidates it', 
       held: true,
     },
   )
+})
+
+test('GitHub sign-in is rate limited per client, not for everyone', async (t) => {
+  const { app, site } = await fixture(t)
+  const start = async (client: string) =>
+    (await app.request('/auth/github', { headers: { host: site, 'x-test-client': client } })).status
+  for (let i = 0; i < 30; i++) assert.equal(await start('attacker'), 302)
+  assert.equal(await start('attacker'), 429)
+  assert.equal(await start('editor'), 302)
 })

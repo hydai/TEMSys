@@ -1,4 +1,4 @@
-import type { Hono } from 'hono'
+import type { Context, Hono } from 'hono'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import { Store, secret } from '../packages/store.ts'
 import { sha } from '../packages/proofs.ts'
@@ -19,6 +19,8 @@ export function githubRoutes(
   db: Store,
   gh: GitHub | undefined,
   origin: (host: string | undefined) => string = (host) => 'http://' + host,
+  // Rate limits apply per client, so one client cannot block everyone.
+  client: (c: Context) => string = () => 'local',
 ) {
   app.get('/api/github', (c) => c.json({ enabled: !!gh }))
   if (!gh) return
@@ -26,7 +28,7 @@ export function githubRoutes(
   const secure = (host: string | undefined) => origin(host).startsWith('https:')
   const back = (reason: 'ok' | Refusal | 'denied') => '/?github=' + reason
   app.get('/auth/github', (c) => {
-    db.limit('github', 30, 60)
+    db.limit('github:' + sha(client(c)), 30, 60)
     const verifier = secret()
     const { nonce } = db.challenge('github-state/' + sha(verifier), undefined, authorizeMs)
     setCookie(c, verifierCookie, verifier, {
@@ -39,7 +41,7 @@ export function githubRoutes(
     return c.redirect(gh.authorizeURL(origin(c.req.header('host')), nonce, verifier), 302)
   })
   app.get('/auth/github/callback', async (c) => {
-    db.limit('github', 30, 60)
+    db.limit('github:' + sha(client(c)), 30, 60)
     const verifier = getCookie(c, verifierCookie) ?? ''
     deleteCookie(c, verifierCookie, { path: '/auth/github' })
     const { state, code, error } = c.req.query()

@@ -70,7 +70,10 @@ export function overview(db: Store, s: Staff) {
     staff: s,
     // Only local accounts can enroll a passkey.
     passkey: db.local(db.user(s.name)),
-    people: db.staff().map((s) => (admin ? s : { name: s.name, role: s.role, active: s.active })),
+    people: db
+      .staff()
+      .map((s) => ({ ...s, usable: db.usable(s.name, s.role) }))
+      .map((s) => (admin ? s : { name: s.name, role: s.role, active: s.active, usable: s.usable })),
     terms: db.terms(s.role === 'editor'),
     rows: rows
       .map((r) => (admin ? { ...common(r), title: '稿件 ' + r.id.slice(0, 8) } : common(r)))
@@ -267,9 +270,7 @@ function replaceReviewers(db: Store, r: Row, next: string[]) {
 function create(db: Store, a: Writer, b: Action) {
   const { invite, draft } = z.strictObject({ invite: creditSchema, draft: draftSchema }).parse(b.data)
   // Skip local editors left over from before GitHub teams were enabled.
-  const editor = db
-    .staff()
-    .find((s) => s.active && s.role === 'editor' && ('github' in s || db.localRoles.includes(s.role)))
+  const editor = db.staff().find((s) => s.role === 'editor' && db.usable(s.name, 'editor'))
   ensure(editor, '尚無值班編輯', 409)
   ensure(
     b.version === 0 &&
@@ -538,7 +539,7 @@ function execute(db: Store, a: Actor, b: Action): object {
       break
     case 'transfer':
       ensure(admin)
-      ensure(typeof data.to === 'string' && db.user(data.to)?.role === 'editor')
+      ensure(typeof data.to === 'string' && db.usable(data.to, 'editor'))
       r.editor = data.to
       msg = '已更換責任編輯'
       break
@@ -563,7 +564,7 @@ function execute(db: Store, a: Actor, b: Action): object {
       state('Submitted', 'InReview', 'Revised', 'Delayed', 'ChangesRequested')
       const list = z.array(text(32)).min(1).max(10).parse(data.reviewers)
       ensure(
-        list.every((n) => n !== r.editor && db.user(n)?.role === 'reviewer'),
+        list.every((n) => n !== r.editor && db.usable(n, 'reviewer')),
         '請選擇有效的獨立審稿人',
         422,
       )
@@ -722,7 +723,7 @@ function execute(db: Store, a: Actor, b: Action): object {
       state('InReview')
       ensure(
         !r.locked &&
-          r.votes.some((n) => r.reviewers.includes(n) && db.user(n)?.role === 'reviewer') &&
+          r.votes.some((n) => r.reviewers.includes(n) && db.usable(n, 'reviewer')) &&
           r.threads.every((t) => !t.required || t.state === 'resolved'),
         '需要獨立審查及所有必要討論結案',
         409,
