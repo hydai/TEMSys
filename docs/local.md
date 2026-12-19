@@ -125,6 +125,31 @@ docker compose exec web node tools/manage.ts verify
 | 緊急暫停 | `npm run manage -- quarantine` 停止本機閱讀與下載。完成撤稿、資料處置與鏡像核對後，用 `npm run manage -- unquarantine` 重建再開放。重建中若再次暫停，舊的解除作業會中止，請先核對最新事件再解除。異地檔案和舊 Git 歷史需另行處理 |
 | 退稿與撤回 | `npm run manage -- purge 30` 只預覽已結案且從未出刊的候選數。加 `--apply` 才會在刪除交易內重新依狀態、發行紀錄及最後更新時間判定候選稿件，並清理對應的私有待辦。預覽後若有更新，實際數目可能減少。30 是演練範例。舊快照、金鑰摘要及已用額度紀錄仍可能存在 |
 
+### 以 GitHub 團隊登入
+
+選用功能，依 [D11](decisions.md) 與 [S01](spec.md#github-團隊登入)。未設定時維持本地帳號。請先用測試組織與測試帳號演練。
+
+1. 在組織建立三個團隊：`tem-admins`、`tem-editors`、`tem-reviewers`。每人只放在一個團隊。
+2. 在組織設定建立 GitHub App。Callback URL 填 `http://localhost:4174/auth/github/callback`，需要時另加 `http://127.0.0.1:4174/auth/github/callback`。取消 Webhook 的 **Active**。權限只開 **Organization permissions → Members: Read-only**，其他維持 No access。
+3. 產生 Client secret 與私鑰，存到專案外的檔案並限制讀取權限。把 App 安裝到這個組織。
+4. 設定環境變數後啟動。
+
+```sh
+export TEM_GITHUB_ORG=<組織>
+export TEM_GITHUB_CLIENT_ID=<App 的 Client ID>
+export TEM_GITHUB_CLIENT_SECRET_FILE=/path/to/client-secret
+export TEM_GITHUB_PRIVATE_KEY_FILE=/path/to/app.private-key.pem
+# 選填：角色:團隊，以及輪詢秒數（30 至 3600）
+export TEM_GITHUB_TEAMS=admin:tem-admins,editor:tem-editors,reviewer:tem-reviewers
+export TEM_GITHUB_SYNC_SECONDS=300
+npm run demo
+```
+
+設定 GitHub 後 `demo` 只建立 `keeper`、`steward` 兩個本地管理員，`account` 指令也只接受 `admin`。編輯與審稿人在[編輯室](http://localhost:4174/)按「以 GitHub 登入」。管理頁顯示最近一次同步時間、失敗原因，以及責任編輯已失去權限、待移交的稿件。
+
+Docker Compose 另需檔案路徑：`TEM_GITHUB_CLIENT_SECRET_PATH`、`TEM_GITHUB_PRIVATE_KEY_PATH`，再執行 `docker compose -f compose.yaml -f compose.github.yaml up --build --wait -d`。容器以 `node` 使用者讀取這兩個檔案。這份覆寫讓 `jobs` 連到外部網路以輪詢 GitHub。
+
+
 ## 讀者獨立保存
 
 `.local/runtime/library` 是從零開始的公開 Git 庫，`mirror/LATEST` 指向目前的 Git Bundle，`site` 是指向當前靜態輸出的相對連結。`TEM_MIRROR` 可指定另一個專用本機目錄。RSS 與 sitemap 的來源預設為 `http://127.0.0.1` 加上 `PORT + 2` 的連接埠。可設定 `TEM_READER_ORIGIN` 指定完整來源（例如 `https://reader.example.org`，不含路徑）。網頁、背景行程及手動建站須使用相同設定。請勿混用公開庫與平台程式本身的 Git 紀錄。

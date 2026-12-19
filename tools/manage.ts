@@ -4,6 +4,7 @@ import { Store, ensure, secret } from '../packages/store.ts'
 import { buildSite, mirror, work, here, unquarantine, verifyLibrary } from '../packages/publisher.ts'
 import { snapshot, recover, purge, resume } from '../packages/recovery.ts'
 import { randomID, roles } from '../packages/shared.ts'
+import { githubConfig } from '../packages/github.ts'
 process.umask(0o077)
 const [op, a, b, c] = process.argv.slice(2)
 const dir = resolve(process.env.TEM_DATA ?? '.local/runtime')
@@ -14,6 +15,8 @@ if (op === 'restore') {
   console.log('復原至新目錄，尚未啟動。核對最新撤稿、刪除與權限後執行 resume。')
 } else {
   const db = new Store(dir)
+  // With GitHub teams enabled only administrators get local accounts.
+  if (githubConfig()) db.localRoles = ['admin']
   try {
     ensure(!db.get('isolated-role'), '隔離復原資料不可用於合併服務')
     ensure(db.get('restored') !== 'hold' || op === 'verify' || op === 'resume', '請先核對復原內容')
@@ -21,12 +24,14 @@ if (op === 'restore') {
       case 'demo': {
         if (!db.staff().length)
           db.tx(() => {
-            for (const [name, role] of [
-              ['editor', 'editor'],
-              ['reviewer', 'reviewer'],
-              ['keeper', 'admin'],
-              ['steward', 'admin'],
-            ] as const) {
+            for (const [name, role] of (
+              [
+                ['editor', 'editor'],
+                ['reviewer', 'reviewer'],
+                ['keeper', 'admin'],
+                ['steward', 'admin'],
+              ] as const
+            ).filter(([, role]) => db.localRoles.includes(role))) {
               const password = secret().slice(0, 18)
               db.manage(name, role, password)
               console.log(name + '　' + password)

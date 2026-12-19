@@ -1,9 +1,10 @@
 import { z } from 'zod'
 import { PNG } from 'pngjs'
-import { Store, ensure, conflict, hidden, hour } from './store.ts'
+import { Store, ensure, conflict, hidden, hour, reservedNames } from './store.ts'
 import { pack, valid, sha, checkRelease } from './proofs.ts'
 import { spend, creditSchema } from './issuer.ts'
 import { renderedText } from './passages.ts'
+import { githubStatus } from './github.ts'
 import { adaptation, mediaSources, storyboard } from './media.ts'
 import { clipLimit } from './clips.ts'
 import { render } from './render.ts'
@@ -30,6 +31,7 @@ import {
   replySchema,
   type Action,
   type Row,
+  type Role,
   type Staff,
   type Revision,
   type Draft,
@@ -66,6 +68,8 @@ export function overview(db: Store, s: Staff) {
   const rows = db.papers().filter((r) => admin || access(s, r))
   return {
     staff: s,
+    // Only local accounts can enroll a passkey.
+    passkey: db.local(db.user(s.name)),
     people: db.staff().map((s) => (admin ? s : { name: s.name, role: s.role, active: s.active })),
     terms: db.terms(s.role === 'editor'),
     rows: rows
@@ -73,6 +77,7 @@ export function overview(db: Store, s: Staff) {
       .sort((a, b) => b.updated - a.updated),
     audit: admin ? db.all('SELECT * FROM audit ORDER BY seq DESC LIMIT 80') : [],
     reports: admin ? db.all("SELECT k,state,tries FROM outbox WHERE state IN ('failed','uncertain')") : [],
+    github: admin && db.githubStaleMs !== undefined ? githubStatus(db) : null,
     notifications: db
       .all<{ id: string; message: string; due: number }>(
         "SELECT id,message,due FROM outbox WHERE dest=? AND state='done' ORDER BY due DESC LIMIT 80",
@@ -196,6 +201,53 @@ function cancelCorrection(r: Row) {
   r.status = 'Published'
 }
 const cancelledApproval = '審稿權限異動，已取消核准與出刊安排，請重新審查'
+function accountRules(db: Store, name: string, role: Role, active: boolean) {
+  if (!active || role !== 'editor')
+    ensure(!db.papers().some((r) => r.editor === name && !finished(r.status)), '請先移交責任稿件', 409)
+  ensure(
+    !db.papers().some((r) => r.status === 'Publishing' && r.reviewers.includes(name)),
+    '請等該稿完成出版',
+    409,
+  )
+}
+function removeReviewer(db: Store, actor: string, name: string, role: Role, active: boolean) {
+  if (active && role === 'reviewer') return
+  // Papers being published keep their reviewer list. Their decision is final
+  // and an inactive account cannot act or count as a vote.
+  for (const r of db.papers().filter((r) => r.reviewers.includes(name) && r.status !== 'Publishing')) {
+    const cancelled = replaceReviewers(
+      db,
+      r,
+      r.reviewers.filter((n) => n !== name),
+    )
+    r.version++
+    r.updated = db.clock()
+    if (cancelled) {
+      db.record(actor, r.id, 'reviewerRevoked', r.status)
+      notify(db, r, cancelledApproval)
+    }
+    db.save(r)
+  }
+}
+// Apply a role or activation change and its effect on assignments. An
+// administrator is refused while the account still edits open papers. A
+// GitHub membership change (`forced`) always applies, because a removed team
+// member must lose access. Their papers then wait for an administrator to
+// transfer them.
+export function changeAccount(
+  db: Store,
+  actor: string,
+  name: string,
+  role: Role,
+  active: boolean,
+  forced: boolean,
+) {
+  if (!forced) accountRules(db, name, role, active)
+  db.run('UPDATE staff SET active=?,role=?,accountVersion=accountVersion+1 WHERE name=?', +active, role, name)
+  db.run('DELETE FROM sessions WHERE name=?', name)
+  removeReviewer(db, actor, name, role, active)
+  db.record(actor, name, 'account', active ? role : 'disabled')
+}
 function replaceReviewers(db: Store, r: Row, next: string[]) {
   const removed = r.reviewers.filter((name) => !next.includes(name))
   r.reviewers = [...new Set(next)]
@@ -214,7 +266,10 @@ function replaceReviewers(db: Store, r: Row, next: string[]) {
 }
 function create(db: Store, a: Writer, b: Action) {
   const { invite, draft } = z.strictObject({ invite: creditSchema, draft: draftSchema }).parse(b.data)
-  const editor = db.staff().find((s) => s.active && s.role === 'editor')
+  // Skip local editors left over from before GitHub teams were enabled.
+  const editor = db
+    .staff()
+    .find((s) => s.active && s.role === 'editor' && ('github' in s || db.localRoles.includes(s.role)))
   ensure(editor, '尚無值班編輯', 409)
   ensure(
     b.version === 0 &&
@@ -406,7 +461,7 @@ function execute(db: Store, a: Actor, b: Action): object {
             accountVersion: z.int().nonnegative().default(0),
           })
           .parse(data)
-        ensure(name !== staff!.name && name !== 'author' && name !== 'system')
+        ensure(name !== staff!.name && !reservedNames.includes(name))
         const existing = db.staff().find((user) => user.name === name)
         // Compare the version captured when the administrator selected this
         // account, under the same BEGIN IMMEDIATE as the credential or role write.
@@ -415,40 +470,27 @@ function execute(db: Store, a: Actor, b: Action): object {
           '帳號已變更，請更新清單並重新選取帳號',
           409,
         )
-        if (!active || role !== 'editor')
-          ensure(!db.papers().some((r) => r.editor === name && !finished(r.status)), '請先移交責任稿件', 409)
-        ensure(
-          !db.papers().some((r) => r.status === 'Publishing' && r.reviewers.includes(name)),
-          '請等該稿完成出版',
-          409,
-        )
-        if (password) db.manage(name, role, password, active)
-        else {
-          ensure(existing, '新增帳號需要密碼', 422)
-          db.run(
-            'UPDATE staff SET active=?,role=?,accountVersion=accountVersion+1 WHERE name=?',
-            +active,
-            role,
-            name,
-          )
-          db.run('DELETE FROM sessions WHERE name=?', name)
-        }
-        if (!active || role !== 'reviewer')
-          for (const r of db.papers().filter((r) => r.reviewers.includes(name))) {
-            const cancelled = replaceReviewers(
-              db,
-              r,
-              r.reviewers.filter((n) => n !== name),
-            )
-            r.version++
-            r.updated = db.clock()
-            if (cancelled) {
-              db.record(staff!.name, r.id, 'reviewerRevoked', r.status)
-              notify(db, r, cancelledApproval)
-            }
-            db.save(r)
+        if (existing?.github) {
+          // GitHub teams decide the role. Administrators can only suspend the
+          // account here, and a suspension survives later membership changes.
+          ensure(!password && role === existing.role, '角色由 GitHub 團隊決定，此處只能停用或恢復', 409)
+          db.run('UPDATE staff SET held=? WHERE name=?', +!active, name)
+          const member = existing.githubState === 'member'
+          ensure(!active || member, '此帳號目前不在單一 GitHub 團隊，無法恢復', 409)
+          changeAccount(db, staff!.name, name, role, active && member, false)
+        } else {
+          if (password) {
+            // manage() also bumps the version, so check the paper rules first.
+            accountRules(db, name, role, active)
+            db.manage(name, role, password, active)
+            removeReviewer(db, staff!.name, name, role, active)
+            db.record(staff!.name, name, 'account', active ? role : 'disabled')
+          } else {
+            ensure(existing, '新增帳號需要密碼', 422)
+            ensure(!active || db.localRoles.includes(role), '啟用 GitHub 團隊後，本機帳號僅限管理員', 409)
+            changeAccount(db, staff!.name, name, role, active, false)
           }
-        db.record(staff!.name, name, 'account', active ? role : 'disabled')
+        }
       }
       if (action === 'invite') {
         db.record(staff!.name, '', 'invite')

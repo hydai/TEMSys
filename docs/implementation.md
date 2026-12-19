@@ -34,11 +34,11 @@
 
 ## 私有資料契約
 
-目前以 Node.js 內建 SQLite 建立 schema v4。v3 補上帳號版本，v4 新增 `issue_receipts` 與到期索引。升級不能補回舊版已消耗的邀請碼。資料夾以環境變數 `TEM_DATA` 選擇。寫入在 `BEGIN IMMEDIATE` 內核對權限及版本。單機原型將低頻寫入的稿件存成一筆 JSON，沒有跨稿附件共用。讀取清單及排程仍會反序列化所有稿件，正式容量測試須量測含圖長稿、版本數與並行寫入，必要時拆表。
+目前以 Node.js 內建 SQLite 建立 schema v5。v3 補上帳號版本，v4 新增 `issue_receipts` 與到期索引，v5 新增 GitHub 帳號欄位。升級不能補回舊版已消耗的邀請碼。資料夾以環境變數 `TEM_DATA` 選擇。寫入在 `BEGIN IMMEDIATE` 內核對權限及版本。單機原型將低頻寫入的稿件存成一筆 JSON，沒有跨稿附件共用。讀取清單及排程仍會反序列化所有稿件，正式容量測試須量測含圖長稿、版本數與並行寫入，必要時拆表。
 
 | 資料 | 約束及用途 |
 | --- | --- |
-| `staff`、`sessions`、`quotas` | 角色、啟用、帳號版本、加鹽 scrypt 密碼驗證值、選用的 Passkey。停權、變更角色、重設密碼或註冊 Passkey 時遞增帳號版本。權杖只存摘要，八小時到期。限制登入及挑戰頻率 |
+| `staff`、`sessions`、`quotas` | 角色、啟用、帳號版本、加鹽 scrypt 密碼驗證值、選用的 Passkey。GitHub 帳號另存唯一的 `github_id`、目前登入名、`github_state`（member、removed、conflict）及管理員停用旗標 `held`，沒有密碼。停權、變更角色、重設密碼或註冊 Passkey 時遞增帳號版本。權杖只存摘要，八小時到期。限制登入及挑戰頻率 |
 | `invites`、`spent` | 分別記錄未兌換額度摘要與已使用的盲簽訊息摘要。不設收件人或跨表對照 |
 | `issue_receipts` | 簽發端保存請求摘要與到期日。用摘要作主鍵，沒有自增列號。不保存原邀請碼、盲化值、回傳簽章或稿件 ID |
 | `papers`、`old_keys` | 隨機私有 ID、唯一逐稿公鑰與 Row。保存舊公鑰摘要以阻擋重用。Row 收納版本、附件、權利、指派、討論、逐稿信箱與發行記錄 |
@@ -56,7 +56,8 @@
 | 作者 `GET /api/issuer`、`POST /api/issue` | 取得公鑰，僅接收 `{grant,blinded,issuerId}`，成功回傳 `{signature}`。相同請求重試仍回 200。簽發公鑰不符回 409，邀請碼已綁定其他請求或逾期回 403，格式錯誤回 422 |
 | 作者 `POST /api/challenge`、`POST /api/message` | 取得 nonce 和 expires。送出 `{key,nonce,signature,request}`。request 為命令，簽章涵蓋服務用途、逐稿公鑰、挑戰、到期時間及完整命令 |
 | 作者 `GET /api/glossary` | 只列已核准的目前詞條 |
-| 工作人員 `POST /api/login`、`/api/passkey`、`/api/logout` | 密碼或通行密鑰登入。註冊密鑰須有工作階段。登出撤銷權杖 |
+| 工作人員 `POST /api/login`、`/api/passkey`、`/api/logout` | 密碼或通行密鑰登入。註冊密鑰須有工作階段。登出撤銷權杖。啟用 GitHub 團隊時只接受本地管理員 |
+| 工作人員 `GET /api/github`、`GET /auth/github`、`GET /auth/github/callback`、`POST /api/github/session` | 查詢是否啟用、導向 GitHub、處理回呼並以 `/?github=ok` 或拒絕原因（none、conflict、held、denied、failed）導回，最後以一次性 HttpOnly Cookie 換取工作階段權杖 |
 | 工作人員 `POST /api/overview`、`/api/message` | 以 `X-Tem-Token` 驗證，分別查詢清單或送出命令。管理員僅能查看稿件代號及管理資料 |
 | 閱讀站 | 靜態檔案及健康檢查，沒有投稿或編輯寫入介面 |
 
@@ -107,7 +108,11 @@ A 是未發表、含圖片、兩處重複選文、程式碼和數學式的新稿
 
 每次通過格式及公鑰檢查的簽發請求先刪除過期紀錄。無新請求時資料可能留在磁碟上，重送時仍須重新查核時限。非空的重試表依摘要排序納入[備份檢查點](../packages/recovery.ts)。空表沿用舊指紋格式。還原不延長期限，操作者仍須防止整份資料庫和獨立檢查點一起回滾。
 
+[GitHub 模組](../packages/github.ts)以 App 私鑰簽 RS256 JWT 取得安裝權杖，分頁讀取三個團隊。`applyRoster` 在寫入交易內比對所有 GitHub 帳號，角色或啟用狀態改變時呼叫與管理員共用的 `changeAccount`，以強制模式套用。[路由](../apps/github.ts)處理 OAuth 及權杖交接。服務與 `manage` CLI 在設定 GitHub 後把 `localRoles` 限為 `admin`。
+
 **T01**　A 的證明讀不到 B，重播與過期挑戰失敗。撤銷指派後舊分頁不能下載附件。輪替後舊金鑰失效，遺失金鑰不能用一般信箱取回。在同一分頁測試手動登出與寫入時收到空白 401 回應，重新登入後看不到先前查詢及稿費試算。另測更換合成地址後舊結果消失。以兩個管理員分頁測試停權後用舊表單重設密碼或改派角色，兩者都應回傳 409，帳號維持停用。
+
+[GitHub 測試](../tests/github.test.ts)以本機假 GitHub 核對 JWT、安裝權杖、OAuth 用戶端及 PKCE。涵蓋改名後保留本地名稱、非成員、多團隊、偽造 state、缺少 Cookie、重放授權碼、移出團隊撤銷工作階段與審稿票、換團隊產生待移交稿件、同步失敗不改帳號但逾期暫停 GitHub 工作階段，以及本地帳號限管理員、停用不受同步影響。
 
 另跑[額度測試](../tests/credits.test.ts)。兩條連線重送同一請求須取得相同結果，兩種盲化值競爭只准一方。強制寫入失敗時邀請碼仍有效。核對期限前一毫秒、到期瞬間、簽發前及簽發中換公鑰均不消耗邀請碼、備份還原與重複扣用。
 

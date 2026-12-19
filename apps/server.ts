@@ -11,6 +11,8 @@ import { Store, ensure } from '../packages/store.ts'
 import { staffAction, overview } from '../packages/editorial.ts'
 import { authorApi, apiError } from './author-api.ts'
 import { passkey } from '../packages/passkey.ts'
+import { GitHub, githubConfig, syncRoster } from '../packages/github.ts'
+import { githubRoutes } from './github.ts'
 import { sha } from '../packages/proofs.ts'
 import { work, buildSite } from '../packages/publisher.ts'
 
@@ -44,6 +46,24 @@ async function openStore() {
   }
 }
 const db = await openStore()
+const github = githubConfig()
+const gh = github && new GitHub(github)
+if (github) {
+  db.localRoles = ['admin']
+  db.githubStaleMs = 3 * github.syncMs
+}
+let syncing = false
+async function syncTeams() {
+  if (!gh || syncing) return
+  syncing = true
+  try {
+    await syncRoster(db, gh)
+  } catch (error) {
+    handleContention(error)
+  } finally {
+    syncing = false
+  }
+}
 function poll() {
   try {
     work(db)
@@ -57,6 +77,10 @@ ensure(!db.get('isolated-role'), '隔離復原資料不可用於合併服務')
 if (process.env.TEM_JOB_MODE === 'worker') {
   poll()
   setInterval(poll, 3000)
+  if (gh) {
+    void syncTeams()
+    setInterval(syncTeams, gh.config.syncMs)
+  }
 } else {
   // Keep the editorial API and retraction worker available while the reader
   // waits for an authoritative snapshot, including after a partial restore.
@@ -96,6 +120,7 @@ if (process.env.TEM_JOB_MODE === 'worker') {
     app.get('/health', (c) => c.json({ ready: true, scope: 'local', mode }))
     if (mode === 'author') app.route('/', authorApi(db, 'both'))
     if (mode === 'staff') {
+      githubRoutes(app, db, gh)
       app.post('/api/login', async (c) => {
         const { name, password } = z
           .strictObject({ name: z.string().max(32), password: staffPassword })
@@ -140,5 +165,11 @@ if (process.env.TEM_JOB_MODE === 'worker') {
     serve({ fetch: app.fetch, port, hostname: process.env.TEM_CONTAINER === '1' ? '0.0.0.0' : '127.0.0.1' })
     console.log(mode + ' http://127.0.0.1:' + port)
   }
-  if (!process.env.TEM_JOB_MODE) setInterval(poll, 2000)
+  if (!process.env.TEM_JOB_MODE) {
+    setInterval(poll, 2000)
+    if (gh) {
+      void syncTeams()
+      setInterval(syncTeams, gh.config.syncMs)
+    }
+  }
 }
