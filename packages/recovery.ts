@@ -52,7 +52,15 @@ function checkpoint(db: Store, head = mainTip(db)) {
   const receipts = db.all('SELECT digest,expires FROM issue_receipts ORDER BY digest')
   return canonical({
     head,
-    staff: db.all('SELECT name,role,active,salt,passkey FROM staff ORDER BY name'),
+    // GitHub accounts also cover their membership state and local suspension.
+    // Local rows keep the pre-v5 shape so earlier checkpoints still match.
+    staff: db
+      .all<Record<string, unknown>>(
+        'SELECT name,role,active,salt,passkey,github_id,github_state,held FROM staff ORDER BY name',
+      )
+      .map(({ github_id, github_state, held, ...s }) =>
+        github_id === null ? s : { ...s, github_id, github_state, held },
+      ),
     papers: db.all('SELECT id,author_key,doc FROM papers ORDER BY id').map((r) => sha(canonical(r))),
     spent: db.all('SELECT digest FROM spent ORDER BY digest'),
     invites: db.all('SELECT digest FROM invites ORDER BY digest'),
