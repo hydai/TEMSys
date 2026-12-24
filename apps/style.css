@@ -382,6 +382,17 @@ small {
   color: #a8b0aa !important;
   font-weight: 650;
 }
+.draft-fields [aria-invalid='true'] {
+  box-shadow: 0 0 0 2px #af311e;
+}
+.pad .headline[aria-invalid='true'] {
+  box-shadow: 0 2px #af311e;
+}
+.field-error {
+  margin: 6px 0;
+  font-size: 14px;
+  font-weight: 550;
+}
 .byline {
   margin: 18px 0 24px;
   gap: 8px;
@@ -895,4 +906,43 @@ hr {
   margin: 0;
   padding: 0;
   border: 0;
+}
+.author-login {
+  width: min(100%, 500px);
+  margin: 8vh auto;
+  padding: clamp(20px, 4vw, 40px);
+  overflow-wrap: anywhere;
+}
+.author-login form,
+.author-login p {
+  margin: 1rem 0;
+}
+.author-login .note,
+.rail .note:has(p) {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.author-login code {
+  display: block;
+  user-select: all;
+}
+.author-library {
+  display: grid;
+  gap: 20px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  align-items: start;
+}
+.author-library button {
+  width: 100%;
+  display: grid;
+  justify-content: stretch;
+  text-align: left;
+  overflow-wrap: anywhere;
+  margin: 8px 0;
+}
+.author-library button span {
+  font-weight: 400;
+}
+.author-library button small {
+  color: var(--muted);
 }

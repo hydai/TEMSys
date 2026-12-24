@@ -33,7 +33,7 @@ export class Store {
       this.db.exec(
         `PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;`,
       )
-      if (this.one<{ user_version: number }>('PRAGMA user_version')!.user_version > 4)
+      if (this.one<{ user_version: number }>('PRAGMA user_version')!.user_version > 5)
         throw Error('資料庫版本過新')
       this.db.exec(`BEGIN IMMEDIATE;
  CREATE TABLE IF NOT EXISTS staff(name TEXT PRIMARY KEY,role TEXT NOT NULL,active INTEGER NOT NULL,digest TEXT,salt TEXT,passkey TEXT);
@@ -44,6 +44,23 @@ export class Store {
  CREATE INDEX IF NOT EXISTS issue_expiry ON issue_receipts(expires);
  CREATE TABLE IF NOT EXISTS spent(digest TEXT PRIMARY KEY);
  CREATE TABLE IF NOT EXISTS papers(id TEXT PRIMARY KEY,author_key TEXT NOT NULL UNIQUE,doc TEXT NOT NULL CHECK(json_valid(doc)));
+ CREATE TABLE IF NOT EXISTS authors(id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL);
+ CREATE TABLE IF NOT EXISTS login_codes(email TEXT PRIMARY KEY, digest TEXT NOT NULL, expires INTEGER NOT NULL, attempts INTEGER DEFAULT 0, preview TEXT);
+ CREATE TABLE IF NOT EXISTS author_sessions(digest TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES authors, expires INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS author_papers(id TEXT PRIMARY KEY REFERENCES papers ON DELETE CASCADE, owner TEXT NOT NULL REFERENCES authors);
+ CREATE INDEX IF NOT EXISTS owned ON author_papers(owner);
+ CREATE TABLE IF NOT EXISTS drafts(owner TEXT NOT NULL REFERENCES authors,id TEXT NOT NULL,base INTEGER NOT NULL,
+   version INTEGER NOT NULL,content TEXT,updated INTEGER NOT NULL,PRIMARY KEY(owner,id,base));
+ CREATE TABLE IF NOT EXISTS mail(id TEXT PRIMARY KEY,paper TEXT NOT NULL REFERENCES author_papers ON DELETE CASCADE,
+   subject TEXT NOT NULL,expected TEXT,created INTEGER NOT NULL,due INTEGER NOT NULL,state TEXT NOT NULL,tries INTEGER DEFAULT 0);
+ CREATE INDEX IF NOT EXISTS mail_due ON mail(state,due);
+ CREATE TABLE IF NOT EXISTS telegram(uid TEXT PRIMARY KEY,name TEXT UNIQUE NOT NULL REFERENCES staff);
+ CREATE TABLE IF NOT EXISTS bot_buttons(k TEXT PRIMARY KEY, uid TEXT NOT NULL REFERENCES telegram ON DELETE CASCADE,
+   paper TEXT NOT NULL REFERENCES author_papers ON DELETE CASCADE, command TEXT NOT NULL, expires INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS bot_reminders(uid TEXT NOT NULL REFERENCES telegram ON DELETE CASCADE,
+   paper TEXT NOT NULL REFERENCES author_papers ON DELETE CASCADE, kind TEXT NOT NULL, sent INTEGER NOT NULL, PRIMARY KEY(uid,paper,kind));
+ CREATE TABLE IF NOT EXISTS payouts(paper TEXT PRIMARY KEY REFERENCES author_papers ON DELETE CASCADE,
+   title TEXT NOT NULL UNIQUE,network TEXT NOT NULL,recipient TEXT,donation INTEGER NOT NULL,state TEXT NOT NULL,votes INTEGER DEFAULT 0,tx TEXT,updated INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS old_keys(digest TEXT PRIMARY KEY);
  CREATE TABLE IF NOT EXISTS operations(scope TEXT,op TEXT,digest TEXT,PRIMARY KEY(scope,op));
  CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY,at INTEGER,actor TEXT,id TEXT,action TEXT,state TEXT);
@@ -74,7 +91,7 @@ export class Store {
       }
       if (!this.one("SELECT 1 FROM pragma_table_info('staff') WHERE name='accountVersion'"))
         this.db.exec('ALTER TABLE staff ADD COLUMN accountVersion INTEGER NOT NULL DEFAULT 1')
-      this.db.exec('PRAGMA user_version=4; COMMIT;')
+      this.db.exec('PRAGMA user_version=5; COMMIT;')
     } catch (error) {
       if (this.db.isTransaction) this.db.exec('ROLLBACK')
       this.db.close()

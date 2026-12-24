@@ -115,39 +115,66 @@ await demonstrate()
 
 // Use a separate four-member test group for simulated ratings. The encoding
 // below is intentionally local. It does not produce calldata for the v2 verifier.
-const reviewers = roster()
-const jury = members(reviewers)
-const spent = new Set<string>()
-const validUntil = Date.now() + 60_000
-async function accept(proof: Awaited<ReturnType<typeof generateProof>>, expected: bigint, scope: bigint) {
-  const nullifier = await verifiedNullifier(proof, String(jury.root), expected, scope)
-  if (nullifier === null || spent.has(nullifier) || Date.now() >= validUntil) return false
-  spent.add(nullifier)
-  return true
+async function rate(title: string) {
+  const reviewers = roster()
+  const jury = members(reviewers)
+  const spent = new Set<string>()
+  const validUntil = Date.now() + 60_000
+  async function accept(proof: Awaited<ReturnType<typeof generateProof>>, expected: bigint, scope: bigint) {
+    const nullifier = await verifiedNullifier(proof, String(jury.root), expected, scope)
+    if (nullifier === null || spent.has(nullifier) || Date.now() >= validUntil) return false
+    spent.add(nullifier)
+    return true
+  }
+  const domain = BigInt(royaltyTitle(title).id)
+  const base = {
+    title,
+    network: 'local',
+    contract: 'fixture-v2',
+    block: 1,
+    order: 0,
+    tx: 'synthetic',
+    hash: 'local',
+  } as const
+  const events: Event[] = [{ ...base, type: 'register', route: 'admin', recipient: 'wallet:demo', index: 0 }]
+  for (const [i, level] of [20, 80].entries()) {
+    const vote = await generateProof(reviewers[i], jury, BigInt(level), domain, 2, artifacts)
+    assert.equal(await accept(vote, BigInt(level), domain + 1n), false)
+    assert.equal(await accept(vote, BigInt(level + 20), domain), false)
+    assert.ok(await accept(vote, BigInt(level), domain))
+    assert.ok(!(await accept(vote, BigInt(level), domain)))
+    events.push({ ...base, type: 'review', level, index: i + 1, nullifier: vote.nullifier })
+  }
+  const [result] = replay(events, new Map([[1, 'local']]))
+  assert.equal(result.units, '50000000')
+  assert.equal(result.status, '模擬可領')
+  return result.count
 }
-const title = 'Demo by Anonymous'
-const domain = BigInt(royaltyTitle(title).id)
-const base = {
-  title,
-  network: 'local',
-  contract: 'fixture-v2',
-  block: 1,
-  order: 0,
-  tx: 'synthetic',
-  hash: 'local',
-} as const
-const events: Event[] = [{ ...base, type: 'register', route: 'admin', recipient: 'wallet:demo', index: 0 }]
-for (const [i, level] of [20, 80].entries()) {
-  const vote = await generateProof(reviewers[i], jury, BigInt(level), domain, 2, artifacts)
-  assert.equal(await accept(vote, BigInt(level), domain + 1n), false)
-  assert.equal(await accept(vote, BigInt(level + 20), domain), false)
-  assert.ok(await accept(vote, BigInt(level), domain))
-  assert.ok(!(await accept(vote, BigInt(level), domain)))
-  events.push({ ...base, type: 'review', level, index: i + 1, nullifier: vote.nullifier })
+await rate('Demo by Anonymous')
+if (process.argv.includes('--rate-local')) {
+  const { Store } = await import('../packages/store.ts')
+  const { registrations, observe, network } = await import('../packages/payouts.ts')
+  const db = new Store(process.env.TEM_DATA ?? '.local/runtime')
+  try {
+    assert.ok(network() === 'local' && !db.get('isolated-role') && db.get('restored') !== 'hold')
+    let count = 0
+    for (const p of registrations(db, 'local')) {
+      if (p.state !== 'rating') continue
+      const votes = await rate(p.title)
+      db.tx(() => {
+        const current = registrations(db, 'local').find((c) => c.paper === p.paper)
+        assert.ok(
+          current?.state === 'rating' && current.title === p.title && current.recipient === p.recipient,
+        )
+        observe(db, p.paper, 'local', { votes, recipient: p.recipient, claimed: !!p.donation })
+      })
+      count++
+    }
+    console.log('本機模擬完成評級的稿件數', count)
+  } finally {
+    db.close()
+  }
 }
-const [result] = replay(events, new Map([[1, 'local']]))
-assert.equal(result.units, '50000000')
-assert.equal(result.status, '模擬可領')
 console.log('Two synthetic reviewer proofs verified in a distinct group. No transaction sent.')
 // snarkjs maintains a worker pool after final verification.
 process.exit(0)

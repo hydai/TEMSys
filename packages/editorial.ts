@@ -1,4 +1,6 @@
 import { z } from 'zod'
+import { authorSession, owns, draftVersion, changedDraft, queueMail, publicURL } from './accounts.ts'
+import { paymentSummary, confirmRecipient, observe } from './payouts.ts'
 import { PNG } from 'pngjs'
 import { Store, ensure, conflict, hidden, hour } from './store.ts'
 import { pack, valid, sha, checkRelease } from './proofs.ts'
@@ -36,13 +38,23 @@ import {
   type Status,
 } from './shared.ts'
 
-type Writer = { key: string }
+type Writer = { key: string; owner?: string }
 type Actor = Writer | Staff
 const actorName = (a: Actor) => ('key' in a ? 'author' : a.name)
 const author = (a: Actor): a is Writer => 'key' in a
 export const access = (s: Staff | undefined, r: Row) =>
   !!s?.active &&
   ((s.role === 'editor' && r.editor === s.name) || (s.role === 'reviewer' && r.reviewers.includes(s.name)))
+export function invited(r: Row, s: Staff) {
+  return (
+    s.active &&
+    s.role === 'reviewer' &&
+    r.workflow === 'email' &&
+    !r.locked &&
+    !!r.nominees?.includes(s.name) &&
+    ['Submitted', 'InReview', 'Revised', 'Delayed', 'ChangesRequested'].includes(r.status)
+  )
+}
 const finished = (status: Status) => ['Rejected', 'Withdrawn', 'Retracted'].includes(status)
 const anchorSchema = z.strictObject({
   exact: text(600),
@@ -63,9 +75,16 @@ const common = (r: Row) => ({
 })
 export function overview(db: Store, s: Staff) {
   const admin = s.role === 'admin'
-  const rows = db.papers().filter((r) => admin || access(s, r))
+  const papers = db.papers()
+  const rows = papers.filter((r) => admin || access(s, r))
   return {
     staff: s,
+    invitations:
+      s.role !== 'reviewer'
+        ? []
+        : papers
+            .filter((r) => invited(r, s))
+            .map((r) => ({ id: r.id, version: r.version, seq: r.revision.seq })),
     people: db.staff().map((s) => (admin ? s : { name: s.name, role: s.role, active: s.active })),
     terms: db.terms(s.role === 'editor'),
     rows: rows
@@ -75,16 +94,30 @@ export function overview(db: Store, s: Staff) {
     reports: admin ? db.all("SELECT k,state,tries FROM outbox WHERE state IN ('failed','uncertain')") : [],
     notifications: db
       .all<{ id: string; message: string; due: number }>(
-        "SELECT id,message,due FROM outbox WHERE dest=? AND state='done' ORDER BY due DESC LIMIT 80",
+        `SELECT id,message,due FROM outbox WHERE dest=? AND state='done'
+          AND (k NOT LIKE 'rating/%' OR EXISTS(SELECT 1 FROM payouts WHERE paper=outbox.id AND state='rating'))
+          ORDER BY due DESC LIMIT 80`,
         s.name,
       )
       .filter((n) => rows.some((r) => r.id === n.id && access(s, r))),
   }
 }
-function view(r: Row, a: Actor) {
+function view(db: Store, r: Row, a: Actor) {
   // Only the submitting author needs the receipt. Never expose the rollback
   // snapshot, which also contains IDs of internal discussions.
   const { correctionThreads, submissionOp, recipientHead, ...visible } = r
+  if (r.workflow === 'email') {
+    if (r.status === 'Published') {
+      visible.publicURL = publicURL(r.article)
+      visible.payment = paymentSummary(db, r.id, author(a))
+    }
+    if (!author(a) && a.role === 'editor')
+      visible.deliveryFailed = !!db.one(
+        "SELECT 1 FROM mail WHERE paper=? AND state IN ('failed','uncertain')",
+        r.id,
+      )
+    if (author(a)) delete visible.nominees
+  }
   if (!author(a)) {
     if (
       a.role === 'editor' &&
@@ -206,14 +239,21 @@ function replaceReviewers(db: Store, r: Row, next: string[]) {
       r.id,
       name,
     )
-  if (!removed.length || !['Scheduled', 'Accepted'].includes(r.status)) return false
+  if (
+    !removed.length ||
+    !['Scheduled', 'Accepted'].includes(r.status) ||
+    (r.workflow === 'email' && r.votes.length >= 2)
+  )
+    return false
   r.status = 'InReview'
   delete r.consent
   r.scheduled = 0
   return true
 }
 function create(db: Store, a: Writer, b: Action) {
-  const { invite, draft } = z.strictObject({ invite: creditSchema, draft: draftSchema }).parse(b.data)
+  const { invite, draft } = a.owner
+    ? { ...z.strictObject({ draft: draftSchema }).parse(b.data), invite: undefined }
+    : z.strictObject({ invite: creditSchema, draft: draftSchema }).parse(b.data)
   const editor = db.staff().find((s) => s.active && s.role === 'editor')
   ensure(editor, '尚無值班編輯', 409)
   ensure(
@@ -224,12 +264,13 @@ function create(db: Store, a: Writer, b: Action) {
     '請建立新的逐稿金鑰',
     409,
   )
-  spend(db, invite)
+  if (invite) spend(db, invite)
   const article = randomID(),
     now = db.clock()
   const r: Row = {
     id: b.id,
     submissionOp: b.op,
+    ...(a.owner ? { workflow: 'email' as const, nominees: [] } : {}),
     article,
     status: 'Submitted',
     version: 1,
@@ -252,7 +293,24 @@ function create(db: Store, a: Writer, b: Action) {
     adaptations: [],
   }
   db.run('INSERT INTO papers VALUES(?,?,?)', r.id, a.key, JSON.stringify(r))
+  if (a.owner) db.run('INSERT INTO author_papers VALUES(?,?)', r.id, a.owner)
   return r
+}
+
+// In Taipei (UTC+8, no DST) noon is 04:00 UTC. The write transaction
+// serializes simultaneous consents and editor changes to reserved dates.
+function nextSlot(db: Store, now: number) {
+  const day = 24 * hour
+  const occupied = new Set(
+    db
+      .papers()
+      .filter((p) => p.status === 'Scheduled' || p.status === 'Publishing')
+      .map((p) => Math.floor((p.scheduled + 8 * hour) / day)),
+  )
+  let date = Math.floor((now + 8 * hour) / day)
+  if (date * day + 4 * hour <= now) date++
+  while (occupied.has(date)) date++
+  return date * day + 4 * hour
 }
 
 const reviewActions = new Set([
@@ -269,7 +327,14 @@ const reviewActions = new Set([
 export const reviewPrefix = (r: Row) => 'review/' + r.revision.seq + '/' + r.id + '/'
 export function notify(db: Store, r: Row, msg: string, internal = false, action = '') {
   const now = db.clock()
-  if (!internal) r.inbox.unshift({ at: now, message: msg })
+  if (!internal) {
+    r.inbox.unshift({ at: now, message: msg })
+    if (r.workflow === 'email') {
+      const subject = msg.split(' · ')[0]
+      if (!['payout', 'claimLocal'].includes(action))
+        queueMail(db, r, subject, action === 'submit' ? null : r.status)
+    }
+  }
   // An accepted operation is executed only once. Private events may share the
   // public version and message, but each still needs its own delivery.
   const event = internal ? randomID() : sha(msg)
@@ -312,6 +377,51 @@ export function writerAction(db: Store, input: unknown) {
   ensure(valid(key, authorization(key, nonce, expires, request), signature), '逐稿證明無效', 401)
   return db.tx(() => execute(db, { key }, request))
 }
+export function accountAction(db: Store, token: string, input: unknown) {
+  const { request, draftVersion: version } = z
+    .strictObject({ request: actionSchema, draftVersion: z.int().nonnegative().optional() })
+    .parse(input)
+  return db.tx(() => {
+    const { owner } = authorSession(db, token)
+    const { id: paper, action } = request
+    const found = db.getPaper(paper)
+    ensure(found ? owns(db, owner, paper) : action === 'submit', hidden, 404)
+    ensure(!['rotate', 'recipient', 'simulation'].includes(action))
+    const base =
+      action === 'submit' ? 0 : action === 'revise' ? z.int().positive().parse(request.data.seq) : null
+    const key = found?.key ?? 'account/' + randomID()
+    if (
+      base !== null &&
+      !db.one('SELECT 1 FROM operations WHERE scope=? AND op=?', 'writer/' + key + '/' + paper, request.op)
+    ) {
+      ensure(version === draftVersion(db, owner, paper, base), changedDraft, 409)
+    }
+    const result = execute(db, { owner, key }, request)
+    if (base !== null && !('duplicate' in result))
+      db.run('DELETE FROM drafts WHERE owner=? AND id=? AND base=?', owner, paper, base)
+    return action === 'read' ? result : { ...result, op: request.op }
+  })
+}
+// The caller resolves staff from the private chat binding inside this transaction.
+export function botCommand(db: Store, uid: string, key: string) {
+  return db.tx(() => {
+    const entry = db.one<{ name: string; command: string }>(
+      `SELECT name,command FROM bot_buttons JOIN telegram USING(uid)
+      WHERE uid=? AND k=? AND expires>?`,
+      uid,
+      key,
+      db.clock(),
+    )
+    ensure(entry, '操作已過期', 409)
+    const user = db.user(entry.name)
+    ensure(user)
+    const request = actionSchema.parse(JSON.parse(entry.command))
+    ensure(['nominate', 'join', 'decline', 'vote'].includes(request.action))
+    const result = execute(db, user, request)
+    db.run('DELETE FROM bot_buttons WHERE k=?', key)
+    return result
+  })
+}
 export function staffAction(db: Store, token: string, input: unknown) {
   return db.tx(() => {
     const staff = db.session(token)
@@ -335,12 +445,14 @@ function execute(db: Store, a: Actor, b: Action): object {
     ensure(
       author(a)
         ? found.key === a.key && !found.row.locked
-        : access(a, found.row) || (admin && ['lock', 'transfer'].includes(action)),
+        : access(a, found.row) ||
+            (['join', 'decline'].includes(action) && invited(found.row, a)) ||
+            (admin && ['lock', 'transfer'].includes(action)),
       hidden,
       404,
     )
   } else ensure(author(a) && action === 'submit', hidden, 404)
-  if (action === 'read') return view(found!.row, a)
+  if (action === 'read') return view(db, found!.row, a)
   const previous = db.one<{ digest: string }>(
     'SELECT digest FROM operations WHERE scope=? AND op=?',
     scope,
@@ -433,7 +545,13 @@ function execute(db: Store, a: Actor, b: Action): object {
           )
           db.run('DELETE FROM sessions WHERE name=?', name)
         }
-        if (!active || role !== 'reviewer')
+        if (!active || existing?.role !== role) db.run('DELETE FROM telegram WHERE name=?', name)
+        if (!active || role !== 'reviewer') {
+          for (const r of db.papers().filter((r) => r.nominees?.includes(name))) {
+            r.nominees = r.nominees?.filter((n) => n !== name)
+            r.version++
+            db.save(r)
+          }
           for (const r of db.papers().filter((r) => r.reviewers.includes(name))) {
             const cancelled = replaceReviewers(
               db,
@@ -448,6 +566,7 @@ function execute(db: Store, a: Actor, b: Action): object {
             }
             db.save(r)
           }
+        }
         db.record(staff!.name, name, 'account', active ? role : 'disabled')
       }
       if (action === 'invite') {
@@ -470,7 +589,7 @@ function execute(db: Store, a: Actor, b: Action): object {
   if (action === 'submit') {
     ensure(author(a) && !found, '稿件已存在', 409)
     const row = create(db, a, b)
-    notify(db, row, '投稿已收件')
+    notify(db, row, '投稿已收件', false, 'submit')
     db.save(row)
     db.record('author', row.id, 'submit', row.status)
     return { ok: true, id: row.id, seq: 1, at: row.created }
@@ -480,6 +599,7 @@ function execute(db: Store, a: Actor, b: Action): object {
   ensure(r.version === b.version, conflict, 409)
   const editor = staff?.role === 'editor'
   const reviewer = staff?.role === 'reviewer'
+  const email = r.workflow === 'email'
   const state = (...allowed: Status[]) => ensure(allowed.includes(r.status), conflict, 409)
   let msg = '',
     internal = false
@@ -516,6 +636,36 @@ function execute(db: Store, a: Actor, b: Action): object {
       msg = '已輪替稿件金鑰'
       break
     }
+    case 'nominate': {
+      ensure(email && editor && !r.locked)
+      state('Submitted', 'InReview', 'Revised', 'Delayed', 'ChangesRequested')
+      const names = z.array(text(32)).min(1).max(10).parse(data.reviewers)
+      ensure(
+        names.every((name) => db.user(name)?.role === 'reviewer' && !r.reviewers.includes(name)),
+        '請選擇尚未指派的審稿人',
+        422,
+      )
+      r.nominees = [...new Set([...(r.nominees ?? []), ...names])]
+      ensure(r.nominees.length + r.reviewers.length <= 10, '最多十位審稿人', 422)
+      msg = '已提名審稿人'
+      internal = true
+      break
+    }
+    case 'join':
+    case 'decline': {
+      ensure(staff && invited(r, staff))
+      r.nominees = r.nominees!.filter((name) => name !== staff.name)
+      if (action === 'join') {
+        replaceReviewers(db, r, [...r.reviewers, staff.name])
+        if (r.status !== 'ChangesRequested') r.status = 'InReview'
+        r.responded = true
+        msg = '已安排審稿'
+      } else {
+        internal = true
+        msg = '審稿人婉拒提名'
+      }
+      break
+    }
     case 'assign': {
       ensure(editor)
       state('Submitted', 'InReview', 'Revised', 'Delayed', 'ChangesRequested')
@@ -526,6 +676,7 @@ function execute(db: Store, a: Actor, b: Action): object {
         422,
       )
       replaceReviewers(db, r, list)
+      if (email) r.nominees = []
       if (r.status !== 'ChangesRequested') r.status = 'InReview'
       r.responded = true
       msg = '已安排審稿'
@@ -595,7 +746,7 @@ function execute(db: Store, a: Actor, b: Action): object {
       })
       internal = v.internal
       msg = internal ? '有新的內部意見' : '有新的審稿意見'
-      if (v.required) r.votes = []
+      if (v.required && !email) r.votes = []
       break
     }
     case 'reply':
@@ -621,7 +772,7 @@ function execute(db: Store, a: Actor, b: Action): object {
       }
       if (t.required && t.state === 'open') {
         t.unansweredSince = since
-        r.votes = []
+        if (!email) r.votes = []
       } else delete t.unansweredSince
       break
     }
@@ -639,11 +790,7 @@ function execute(db: Store, a: Actor, b: Action): object {
     case 'revise': {
       ensure(author(a))
       state('ChangesRequested')
-      ensure(
-        r.threads.every((t) => !t.required || t.state !== 'open'),
-        '請先逐項回覆必要意見',
-        409,
-      )
+      ensure(email || r.threads.every((t) => !t.required || t.state !== 'open'), '請先逐項回覆必要意見', 409)
       const { draft, seq } = z.strictObject({ draft: draftSchema, seq: z.int() }).parse(data)
       ensure(seq === r.revision.seq && (!r.revision.prior || draft.prior), conflict, 409)
       r.history.push(r.revision)
@@ -657,7 +804,8 @@ function execute(db: Store, a: Actor, b: Action): object {
         r.releases.length + 1,
       )
       relocateThreads(r)
-      r.status = 'Revised'
+      r.status = email && r.reviewers.length ? 'InReview' : 'Revised'
+      if (email) r.nominees = []
       delete r.consent
       r.votes = []
       msg = '已送回新版'
@@ -667,16 +815,27 @@ function execute(db: Store, a: Actor, b: Action): object {
       ensure(reviewer)
       state('InReview')
       ensure(
-        !r.votes.includes(staff!.name) && r.threads.every((t) => !t.required || t.state === 'resolved'),
+        !r.votes.includes(staff!.name) &&
+          (email ? !r.locked : r.threads.every((t) => !t.required || t.state === 'resolved')),
         '請先處理必要討論或確認是否已審查',
         409,
       )
       r.votes.push(staff!.name)
-      msg = '已提交審查結論'
-      internal = true
+      if (
+        email &&
+        r.votes.filter((n) => r.reviewers.includes(n) && db.user(n)?.role === 'reviewer').length >= 2
+      ) {
+        r.status = 'Accepted'
+        r.nominees = []
+        msg = '審稿通過，請確認定稿與授權'
+        db.record('system', r.id, 'accept', r.status)
+      } else {
+        msg = '已提交審查結論'
+        internal = true
+      }
       break
     case 'accept':
-      ensure(editor)
+      ensure(editor && !email)
       state('InReview')
       ensure(
         !r.locked &&
@@ -731,13 +890,22 @@ function execute(db: Store, a: Actor, b: Action): object {
       }
       r.consent = { ...c, at: now }
       msg = '定稿及授權已確認'
+      if (email) {
+        ensure(!r.locked && r.votes.length >= 2, '請先完成兩人審稿', 409)
+        r.scheduled = nextSlot(db, now)
+        r.status = 'Scheduled'
+        msg = '定稿已授權並自動排程'
+        db.record('system', r.id, 'schedule', r.status)
+      }
       break
     }
     case 'schedule':
       ensure(editor)
-      state('Accepted')
+      if (email) state('Scheduled', 'Accepted')
+      else state('Accepted')
       ensure(r.consent?.root === r.revision.root && !r.locked, '尚未同意定稿或稿件已停用', 409)
       r.scheduled = z.int().nonnegative().parse(data.when) || now
+      if (email) ensure(r.scheduled >= now, '改期請選擇未來時間', 422)
       r.status = 'Scheduled'
       msg = '已排入出版'
       break
@@ -790,7 +958,39 @@ function execute(db: Store, a: Actor, b: Action): object {
       msg = '已提議詞條'
       internal = !!staff
       break
+    case 'claimLocal': {
+      ensure(email && author(a))
+      state('Published')
+      const payment = paymentSummary(db, r.id, true)
+      ensure(payment?.local && payment.state === 'claimable' && !payment.donation && payment.recipient)
+      observe(db, r.id, 'local', { recipient: payment.recipient, votes: payment.votes, claimed: true })
+      msg = '模擬已領款'
+      break
+    }
+    case 'payout': {
+      ensure(email && author(a))
+      state('Published')
+      confirmRecipient(db, r, data)
+      msg = paymentSummary(db, r.id, true)?.local ? '模擬已登記，等待匿名評級' : '收款地址已確認，等待登記'
+      break
+    }
+    case 'retryMail': {
+      ensure(email && editor)
+      ensure(
+        db.run(
+          "UPDATE mail SET state='pending',tries=0,due=? WHERE paper=? AND state IN ('failed','uncertain')",
+          now,
+          r.id,
+        ).changes,
+        '沒有待重試的通知',
+        409,
+      )
+      internal = true
+      msg = '已重新排入寄信'
+      break
+    }
     case 'recipient': {
+      ensure(!email)
       ensure(author(a) && eligibility(r.revision) === '可模擬評級')
       state('Published')
       ensure(r.royaltyTitle && !db.royaltyTitleTaken(r.id, r.royaltyTitle), '稿費標題待核對', 409)
@@ -823,7 +1023,7 @@ function execute(db: Store, a: Actor, b: Action): object {
       break
     }
     case 'simulation': {
-      ensure(editor)
+      ensure(editor && !email)
       state('Published')
       ensure(eligibility(r.revision) === '可模擬評級' && r.royaltyTitle, '無模擬領款資格', 409)
       ensure(!db.royaltyTitleTaken(r.id, r.royaltyTitle), '稿費標題待核對', 409)
@@ -944,7 +1144,7 @@ function execute(db: Store, a: Actor, b: Action): object {
       r.id,
     )
   db.record(actorName(a), r.id, action, r.status)
-  notify(db, r, msg, internal, action)
+  notify(db, r, msg, internal, email && action === 'vote' && !internal ? 'accept' : action)
   db.save(r)
   return { ok: true, id: r.id, version: r.version, status: statuses[r.status] }
 }

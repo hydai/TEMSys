@@ -24,6 +24,7 @@ import {
 import { selectSources } from '../packages/selector.ts'
 import { download } from './keys.ts'
 import { staffReceipt } from './receipts.ts'
+import { Payout } from './payout.tsx'
 import { Storyboard, type DeskPaper } from './storyboard.tsx'
 import {
   AccessRevoked,
@@ -45,6 +46,7 @@ import {
 type Dashboard = {
   staff: Staff
   people: (Staff & { accountVersion?: number })[]
+  invitations?: Pick<Row, 'id' | 'version'>[]
   rows: (Row & { title: string; seq: number })[]
   terms: Term[]
   notifications: { id: string; message: string; due: number }[]
@@ -221,10 +223,11 @@ function Decisions({
   const levels = level.split(',').filter(Boolean).map(Number)
   const s = r.status
   const editor = db.staff.role === 'editor'
+  const email = r.workflow === 'email'
   const reader =
     'http://' + location.hostname + ':' + (Number(location.port) + 1) + '/read/' + r.article + '/'
   const open = r.threads.filter((t) => t.required && t.state !== 'resolved')
-  const eligible = eligibility(r.revision) === '可模擬評級'
+  const eligible = !email && eligibility(r.revision) === '可模擬評級'
   const canAssign = ['Submitted', 'Delayed', 'Revised', 'InReview', 'ChangesRequested'].includes(s)
   const reviewersAvailable = db.people.filter(
     (p) => p.role === 'reviewer' && p.active && (canAssign || r.reviewers.includes(p.name)),
@@ -239,11 +242,17 @@ function Decisions({
       <p className="meta">
         {r.votes.length} 位已同意 · {open.length} 項必要意見未結案
       </p>
+      {email && <p className="meta">本版兩人同意即通過。留言可保留未結案。</p>}
+      {editor && r.deliveryFailed && (
+        <button className="danger" onClick={() => run('retryMail')}>
+          通知投遞失敗，重新排入寄信
+        </button>
+      )}
       {r.reason && <blockquote>{r.reason}</blockquote>}
       {!editor && s === 'InReview' && (
         <button
           className="primary wide"
-          disabled={!!open.length || r.votes.includes(db.staff.name)}
+          disabled={(email ? r.locked : !!open.length) || r.votes.includes(db.staff.name)}
           onClick={() => run('vote')}
         >
           同意本版出刊
@@ -266,6 +275,21 @@ function Decisions({
               {t.name}
             </label>
           ))}
+          {email && canAssign && (
+            <>
+              {!!r.nominees?.length && <p>待接審 · {r.nominees.join('、')}</p>}
+              <button
+                className="wide"
+                disabled={!reviewers.some((name) => !r.reviewers.includes(name))}
+                onClick={() =>
+                  run('nominate', { reviewers: reviewers.filter((name) => !r.reviewers.includes(name)) })
+                }
+              >
+                提名所選審稿人
+              </button>
+              <small>直接指派會取代目前名單並取消所有待接審邀請。</small>
+            </>
+          )}
           <button
             className="wide"
             disabled={removing ? !removed.length : !reviewers.length}
@@ -284,13 +308,15 @@ function Decisions({
               <button className="wide" onClick={() => run('return')}>
                 要求修訂
               </button>
-              <button
-                className="primary wide"
-                disabled={!!open.length || !r.votes.length}
-                onClick={() => run('accept')}
-              >
-                核准定稿
-              </button>
+              {!email && (
+                <button
+                  className="primary wide"
+                  disabled={!!open.length || !r.votes.length}
+                  onClick={() => run('accept')}
+                >
+                  核准定稿
+                </button>
+              )}
             </>
           )}
           {['Submitted', 'InReview'].includes(s) && (
@@ -311,7 +337,7 @@ function Decisions({
         </>
       )}
       {editor &&
-        s === 'Accepted' &&
+        (s === 'Accepted' || (email && s === 'Scheduled')) &&
         (r.consent ? (
           <>
             <p>作者已同意定稿及 CC BY-SA 4.0</p>
@@ -322,7 +348,7 @@ function Decisions({
               className="primary wide"
               onClick={() => run('schedule', { when: when ? Date.parse(when + '+08:00') : 0 })}
             >
-              {when ? '排程出刊' : '立即出刊'}
+              {when ? (s === 'Scheduled' ? '變更出刊時間' : '排程出刊') : '立即出刊'}
             </button>
           </>
         ) : (
@@ -336,9 +362,10 @@ function Decisions({
       {s === 'Scheduled' && <p>排定 {date(r.scheduled)} 出刊</p>}
       {s === 'Published' && (
         <>
-          <a href={reader} target="_blank" rel="noreferrer">
+          <a href={r.publicURL ?? reader} target="_blank" rel="noreferrer">
             查看出刊頁 ↗
           </a>
+          {r.payment && <Payout payment={r.payment} busy={busy} />}
           {editor && eligible && !r.royaltyTitle && <p>稿費標題待核對，暫停模擬領款。</p>}
           {editor && eligible && r.royaltyTitle && (
             <details>
@@ -746,7 +773,18 @@ function Desk() {
                 ))}
               </select>
             </div>
-            {!list.length && (
+            {db.invitations?.map((item) => (
+              <div className="entry" key={item.id}>
+                審稿邀請 · {item.id.slice(0, 8)}
+                <button disabled={busy} onClick={() => run('join', { row: item })}>
+                  接受審稿
+                </button>
+                <button disabled={busy} onClick={() => run('decline', { row: item })}>
+                  婉拒
+                </button>
+              </div>
+            ))}
+            {!list.length && !db.invitations?.length && (
               <div className="empty">
                 <BookOpen />
                 <h2>沒有符合的稿件</h2>

@@ -26,7 +26,16 @@ function internal({ action, data }: Action, row: Row | null) {
   if (action === 'comment') return data.internal === true
   if (['resolve', 'reopen', 'reply'].includes(action))
     return row?.threads.find((t) => t.id === data.thread)?.internal
-  return ['vote', 'term', 'adapt', 'approveMedia', 'selectMedia'].includes(action)
+  return [
+    'nominate',
+    'decline',
+    'retryMail',
+    'vote',
+    'term',
+    'adapt',
+    'approveMedia',
+    'selectMedia',
+  ].includes(action)
 }
 export function staffReceipt(request: Action, value: unknown, row: Row | null) {
   const binding = accepted.strip().safeParse(value).data
@@ -62,6 +71,8 @@ export function staffReceipt(request: Action, value: unknown, row: Row | null) {
   }
   // Internal review events deliberately leave the author's version unchanged.
   const receipt = updated.safeParse(value).data
-  const expected = request.version + (internal(request, row) ? 0 : 1)
+  const autoAccepted =
+    request.action === 'vote' && row?.workflow === 'email' && receipt?.status === statuses.Accepted
+  const expected = request.version + (internal(request, row) && !autoAccepted ? 0 : 1)
   return receipt?.version === expected ? receipt : undefined
 }

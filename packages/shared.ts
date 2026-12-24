@@ -63,12 +63,9 @@ export const draftSchema = z
     assets: z.array(attachment).max(6),
     tags: z.array(text(24)).max(6),
   })
-  .refine(
-    (d) =>
-      (d.ai === '未使用' || d.explanation !== '') &&
-      (!d.prior || d.source !== '') &&
-      new Set(d.assets.map((a) => a.name)).size === d.assets.length,
-  )
+  .refine((d) => d.ai === '未使用' || d.explanation !== '', { path: ['explanation'] })
+  .refine((d) => !d.prior || d.source !== '', { path: ['source'] })
+  .refine((d) => new Set(d.assets.map((a) => a.name)).size === d.assets.length, { path: ['assets'] })
 export type Draft = z.infer<typeof draftSchema>
 export type Revision = Draft & {
   seq: number
@@ -100,8 +97,23 @@ export type Consent = {
   signature?: Signature
 }
 export type RecipientHead = { count: number; digest: string }
+export type Payment = {
+  state: 'address' | 'pending' | 'rating' | 'claimable' | 'claimed' | 'donated' | 'check'
+  local: boolean
+  donation: boolean
+  votes: number
+  title: string
+  recipient?: string
+  tx?: string
+}
 export type Row = {
   id: string
+  workflow?: 'email'
+  nominees?: string[]
+  // Computed on read only. Account and delivery records stay outside manuscript JSON.
+  payment?: Payment
+  deliveryFailed?: boolean
+  publicURL?: string
   submissionOp?: string
   article: string
   status: Status

@@ -31,6 +31,8 @@ import {
 import { canonical, eligibility, randomID, releaseMessage, signatureSchema, type Row } from './shared.ts'
 import { pack, keypair, sha, signed, valid } from './proofs.ts'
 import { access, notify, reviewPrefix } from './editorial.ts'
+import { queueMail } from './accounts.ts'
+import { startPayout, ratingReminders } from './payouts.ts'
 import { royaltyTitle } from './royalty.ts'
 
 export const here = (db: Store) => resolve(db.dir, 'library')
@@ -646,13 +648,21 @@ export function due(db: Store) {
         if (!db.get(k)) {
           db.set(k, 'sent')
           r.inbox.unshift({ at: now, message: '尚有必要意見待回覆' })
+          queueMail(db, r, '尚有必要意見待回覆')
           db.save(r)
         }
       }
     }
+    ratingReminders(db)
+    db.run('DELETE FROM login_codes WHERE expires<=?', now)
+    db.run('DELETE FROM author_sessions WHERE expires<=?', now)
     db.run('DELETE FROM sessions WHERE expires<=?', now)
     db.run('DELETE FROM challenges WHERE expires<=?', now)
   })
+}
+function eligibleForRegistration(r: Row, draft: Row['revision']) {
+  const status = eligibility(draft)
+  return status === '可模擬評級' || (r.workflow === 'email' && (status === '捐給 TEM' || status === '待決'))
 }
 function deliver(db: Store, job: Job) {
   const { k, id, dest } = job
@@ -675,13 +685,13 @@ function deliver(db: Store, job: Job) {
         at: result.at,
         summary: r.correction,
       })
-      if (r.releases.length === 1 && eligibility(r.revision) === '可模擬評級')
+      if (r.releases.length === 1 && eligibleForRegistration(r, r.revision))
         db.enqueue(k + '/royalty', id, 'system/royalty', '核對稿費標題')
       r.status = 'Published'
       delete r.correctionThreads
       r.version++
       r.updated = db.clock()
-      notify(db, r, '文章已出刊，正式領款暫緩', false, 'publish')
+      notify(db, r, r.workflow === 'email' ? '文章已出刊' : '文章已出刊，正式領款暫緩', false, 'publish')
       db.record('system', r.id, 'published', r.status)
       db.save(r)
       db.enqueue(k + '/site', id, 'site', '更新閱讀站')
@@ -691,7 +701,7 @@ function deliver(db: Store, job: Job) {
     if (!r || r.status === 'Retracted' || r.royaltyTitle) return 'cancelled'
     const original = [...r.history, r.revision].find((v) => v.seq === r.releases[0]?.seq)
     ensure(original && original.root === r.releases[0].root, '首版稿件不符')
-    if (eligibility(original) !== '可模擬評級') return 'cancelled'
+    if (!eligibleForRegistration(r, original)) return 'cancelled'
     let title
     try {
       title = royaltyTitle(original.title + ' by ' + original.byline + '-' + r.article.slice(0, 8)).title
@@ -706,6 +716,7 @@ function deliver(db: Store, job: Job) {
     }
     r.royaltyTitle = title
     db.save(r)
+    if (r.workflow === 'email') startPayout(db, r, original.reward === '捐給 TEM')
   } else if (dest === 'retract') {
     if (!r || r.status !== 'Retracted') return 'cancelled'
     retract(db, r)
@@ -719,6 +730,10 @@ function deliver(db: Store, job: Job) {
   else if (
     !r ||
     !access(db.user(dest), r) ||
+    (k.startsWith('rating/') &&
+      (r.status !== 'Published' ||
+        r.locked ||
+        !db.one("SELECT 1 FROM payouts WHERE paper=? AND state='rating'", id))) ||
     (k.startsWith('review/') && !k.startsWith(reviewPrefix(r))) ||
     (k.startsWith('decision/') && !k.startsWith(['decision', r.status, r.id, ''].join('/'))) ||
     (k.startsWith(r.id + '/') && job.message === '已排入出版' && r.status !== 'Scheduled') ||

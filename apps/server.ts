@@ -12,6 +12,7 @@ import { staffAction, overview } from '../packages/editorial.ts'
 import { authorApi, apiError } from './author-api.ts'
 import { passkey } from '../packages/passkey.ts'
 import { sha } from '../packages/proofs.ts'
+import { deliverMail } from '../packages/accounts.ts'
 import { work, buildSite } from '../packages/publisher.ts'
 
 process.umask(0o077)
@@ -44,9 +45,18 @@ async function openStore() {
   }
 }
 const db = await openStore()
+let mailing = false
 function poll() {
   try {
     work(db)
+    if (!mailing) {
+      mailing = true
+      void deliverMail(db)
+        .catch(() => console.error('無法處理郵件佇列'))
+        .finally(() => {
+          mailing = false
+        })
+    }
   } catch (error) {
     handleContention(error)
   }

@@ -142,7 +142,7 @@ test('two author profiles submit three papers through the isolated relay, then r
     for (let i = 0; i < 3; i++) {
       const p = await contexts[i < 2 ? 0 : 1].newPage()
       pages.push(p)
-      await p.goto(origin)
+      await p.goto(origin + '/#lab')
       await click(p, '載入範例')
       await p.getByLabel('文章標題').fill('PAPER_CANARY_' + 'ABC'[i])
       await p.getByLabel('本機加密密碼').fill(password)
@@ -345,7 +345,7 @@ test('the browser recovers an interrupted issuance and uses three encrypted cred
     })
     const start = async () => {
       const page = await context.newPage()
-      await page.goto(origin)
+      await page.goto(origin + '/#lab')
       return page
     }
     for (let i = 0; i < 3; i++) {

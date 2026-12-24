@@ -7,6 +7,7 @@ import { Field } from './ui.tsx'
 
 export function DraftPanel({
   draft,
+  account,
   row,
   edit,
   busy,
@@ -14,6 +15,7 @@ export function DraftPanel({
   restore,
   notice,
 }: {
+  account?: boolean
   draft?: Draft
   row: Row | null
   edit: number | null
@@ -42,7 +44,10 @@ export function DraftPanel({
     <details className="checks">
       <summary>{draft ? '離線草稿' : '匯入修訂草稿'}</summary>
       <fieldset className="draft-fields" disabled={busy}>
-        <small>只在本機加解密。草稿包含內文、圖片與投稿設定。請另存密碼、逐稿復原包和額度。</small>
+        <small>
+          只在本機加解密。草稿包含內文、圖片與投稿設定。
+          {account ? '請另存密碼。匯入後會自動儲存至帳號。' : '請另存密碼、逐稿復原包和額度。'}
+        </small>
         <Field label="草稿密碼">
           <input ref={password} type="password" autoComplete="new-password" placeholder="至少 12 個字元" />
         </Field>

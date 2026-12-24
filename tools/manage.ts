@@ -1,5 +1,7 @@
 import { resolve } from 'node:path'
 import { existsSync } from 'node:fs'
+import { bindTelegram } from '../packages/telegram.ts'
+import { deliverMail, mailbox } from '../packages/accounts.ts'
 import { Store, ensure, secret } from '../packages/store.ts'
 import { buildSite, mirror, work, here, unquarantine, verifyLibrary } from '../packages/publisher.ts'
 import { snapshot, recover, purge, resume } from '../packages/recovery.ts'
@@ -24,6 +26,7 @@ if (op === 'restore') {
             for (const [name, role] of [
               ['editor', 'editor'],
               ['reviewer', 'reviewer'],
+              ['reviewer2', 'reviewer'],
               ['keeper', 'admin'],
               ['steward', 'admin'],
             ] as const) {
@@ -60,11 +63,18 @@ if (op === 'restore') {
         })
         break
       }
+      case 'telegram':
+        bindTelegram(db, a, b)
+        break
+      case 'mail':
+        console.log(mailbox(db, a))
+        break
       case 'invite':
         console.log(db.invite())
         break
       case 'jobs':
         work(db)
+        await deliverMail(db)
         break
       case 'site':
         console.log(buildSite(db))

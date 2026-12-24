@@ -54,6 +54,16 @@ function checkpoint(db: Store, head = mainTip(db)) {
     head,
     staff: db.all('SELECT name,role,active,salt,passkey FROM staff ORDER BY name'),
     papers: db.all('SELECT id,author_key,doc FROM papers ORDER BY id').map((r) => sha(canonical(r))),
+    ...(db.one('SELECT 1 FROM authors')
+      ? {
+          accounts: ['authors', 'author_papers', 'drafts', 'payouts'].map((table) =>
+            sha(canonical(db.all('SELECT * FROM ' + table + ' ORDER BY rowid'))),
+          ),
+        }
+      : {}),
+    ...(db.one('SELECT 1 FROM telegram')
+      ? { telegram: sha(canonical(db.all('SELECT * FROM telegram ORDER BY uid'))) }
+      : {}),
     spent: db.all('SELECT digest FROM spent ORDER BY digest'),
     invites: db.all('SELECT digest FROM invites ORDER BY digest'),
     // A pre-v4 checkpoint has no retry records.
@@ -237,6 +247,11 @@ export function recover(
       )
       db.tx(() => {
         db.run('DELETE FROM sessions')
+        db.run('DELETE FROM author_sessions')
+        db.run('DELETE FROM login_codes')
+        db.run('DELETE FROM bot_buttons')
+        db.run("UPDATE payouts SET state='check' WHERE network<>'local' AND state='pending'")
+        db.run("UPDATE mail SET state='uncertain' WHERE state IN ('pending','sending')")
         db.run('DELETE FROM challenges')
         if (point) db.set('isolated-role', 'editorial')
         db.set('worker', '0')
@@ -280,6 +295,11 @@ export function purge(db: Store, days: number, apply = false) {
     for (const r of expired) {
       const key = db.getPaper(r.id)!.key
       db.run('INSERT OR IGNORE INTO old_keys VALUES(?)', sha(key))
+      db.run(
+        'DELETE FROM drafts WHERE id=? AND owner=(SELECT owner FROM author_papers WHERE id=?)',
+        r.id,
+        r.id,
+      )
       db.run('DELETE FROM papers WHERE id=?', r.id)
       db.run('DELETE FROM audit WHERE id=?', r.id)
       db.run('DELETE FROM outbox WHERE id=?', r.id)

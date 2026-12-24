@@ -36,13 +36,17 @@ import {
   hex,
   eligibility,
   type Draft,
+  type Action,
   type Row,
   type Term,
   type Medium,
 } from '../packages/shared.ts'
-import { createKit, send, signature, download, decrypt, encrypt, type Kit } from './keys.ts'
+import { Accounts, useAutosave, PublicationLink, type Account } from './accounts.tsx'
+import { Payout } from './payout.tsx'
+import { createKit, send as signedSend, signature, download, decrypt, encrypt, type Kit } from './keys.ts'
 import { CreditPanel, type Quota } from './credit.tsx'
 import { DraftPanel } from './drafts.tsx'
+import { submissionIssue, type DraftIssue } from './draft-validation.ts'
 import { RecipientHistory, useRecipientReceipts } from './recipients.tsx'
 import type { Credit } from '../packages/quota.ts'
 import {
@@ -106,16 +110,17 @@ function editableDraft(draft: Draft, base?: Draft): Draft {
   if (draft.ai === '未使用' && draft.explanation) draft = { ...draft, explanation: '' }
   return base?.prior && !draft.prior ? { ...draft, prior: true, source: base.source } : draft
 }
-type Receipt = { kit: Kit; message: string; rotation?: 'confirmed' | 'pending' }
+type Access = Kit | { id: string; key: string; account: true }
+type Receipt = { kit: Access; message: string; rotation?: 'confirmed' | 'pending' }
 async function creditFingerprint(credit: Credit) {
   const bytes = encode('tem-local-credit-recovery-v1/' + credit.message)
   return hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)))
 }
-function Author() {
+function Author({ account }: { account?: Account }) {
   const [terms, setTerms] = useState<Term[]>([])
-  const [drafts, saveDrafts] = useState<Record<string, Draft>>({}),
+  const [drafts, saveDrafts] = useState<Record<string, Draft>>(account?.drafts ?? {}),
     [mode, modeSet] = useState('撰寫'),
-    [row, load] = useState<Row | null>(null),
+    [row, load] = useState<Row | null>(account?.initial ?? null),
     [edit, toggle] = useState<number | null>(null)
   const [receipt, acknowledge] = useState<Receipt | null>(null)
   // Keep the last usable dictionary if a refresh fails. Ignore responses from
@@ -147,7 +152,7 @@ function Author() {
     if (row || writing) refreshTerms().catch(() => {})
     return () => glossary.current?.abort()
   }, [row, edit, writing, importCount])
-  // Keep drafts in this tab only. Reading or replying can advance row.version
+  // Reading or replying can advance row.version
   // without changing the manuscript revision the local edits were based on.
   const draftKey = row ? row.id + '/' + (edit ?? row.revision.seq) : 'new'
   const draft = editableDraft(drafts[draftKey] ?? blank(), row?.revision)
@@ -169,15 +174,48 @@ function Author() {
   const [attest, attested] = useState(false),
     [signed, sign] = useState(false),
     [ready, confirm] = useState(false)
-  const kit = row ? activeKit : newKit
+  const kit: Access | null = account
+    ? { id: account.id, key: account.id, account: true }
+    : row
+      ? activeKit
+      : newKit
+  const sync = useAutosave(account, draftKey, drafts[draftKey])
+  function send<T>(access: Access, request: Action) {
+    return 'account' in access ? sync.send<T>(request) : signedSend<T>(access, request)
+  }
   const { write, clearWrites } = useWrites()
   const recipients = useRecipientReceipts()
   const replies = useReplyDrafts(row?.id)
-  const { task, busy, alert, setNotice } = useTask()
+  const { task, busy, alert, setNotice } = useTask(sync.expire)
   const file = useRef<HTMLInputElement>(null)
   const editor = useRef<import('@uiw/react-codemirror').ReactCodeMirrorRef>(null)
+  const fields = useRef<HTMLFieldSetElement>(null)
+  const [problem, report] = useState<DraftIssue | null>(null)
+  const focused = useRef<DraftIssue | null>(null)
+  useEffect(() => report(null), [draftKey, edit, importCount])
+  useEffect(() => {
+    // The task temporarily disables the entire fieldset. Focus only after
+    // controls are interactive again, once per submission attempt.
+    if (!problem || busy || focused.current === problem) return
+    focused.current = problem
+    const target = fields.current?.querySelector<HTMLElement>('[aria-invalid="true"]')
+    if (problem.field === 'markdown') editor.current?.view?.focus()
+    else target?.focus({ preventScroll: true })
+    target?.scrollIntoView({ block: 'center' })
+  }, [problem, busy])
+  const invalid = (field: DraftIssue['field'], index?: number) =>
+    problem?.field === field && problem.index === index
+      ? { 'aria-invalid': true, 'aria-describedby': 'submission-error' }
+      : undefined
+  const feedback = (field: DraftIssue['field'], index?: number) =>
+    invalid(field, index) && (
+      <p className="bad field-error" role="alert" id="submission-error">
+        {problem?.message}
+      </p>
+    )
   const draftPanel = (
     <DraftPanel
+      account={!!account}
       key={draftKey + ':' + importCount}
       draft={row && !edit ? undefined : draft}
       row={row}
@@ -186,6 +224,8 @@ function Author() {
       task={task}
       notice={setNotice}
       restore={(saved, seq) => {
+        if (account && row && (row.revision.seq !== seq || row.status !== 'ChangesRequested'))
+          throw Error('請先確認正在修訂相同稿版')
         const key = row ? row.id + '/' + seq : 'new'
         if (drafts[key]) {
           const target = seq ? '以第 ' + seq + ' 版為基礎的草稿' : '未送出的新稿'
@@ -200,12 +240,16 @@ function Author() {
       }}
     />
   )
-  const update = (value: Partial<Draft>) =>
+  const update = (value: Partial<Draft>) => {
+    if (problem && (problem.field in value || (problem.field === 'explanation' && 'ai' in value)))
+      report(null)
     saveDrafts((current) => {
       const existing = editableDraft(current[draftKey] ?? blank(), row?.revision)
       return { ...current, [draftKey]: editableDraft({ ...existing, ...value }, row?.revision) }
     })
+  }
   function discard() {
+    report(null)
     saveDrafts((current) => {
       const next = { ...current }
       delete next[draftKey]
@@ -225,7 +269,7 @@ function Author() {
     confirm(false)
     attested(false)
   }
-  const refresh = async (k: Kit, reconcile = false) => {
+  const refresh = async (k: Access, reconcile = false) => {
     const r = await send<Row>(k, readCommand({ id: k.id, version: 0 }))
     if (r.id !== k.id || !r.revision) throw Error('稿件進度回應不完整')
     recipients.reconcile(r)
@@ -239,7 +283,7 @@ function Author() {
     load(r)
     toggle(null)
     open(false)
-    store(k)
+    if (!('account' in k)) store(k)
     choose('')
     permit([])
     sign(false)
@@ -304,24 +348,27 @@ function Author() {
   }
   const submit = () =>
     task(async () => {
-      if (draft.ai !== '未使用' && !draft.explanation.trim()) throw Error('請補上 AI 使用說明')
-      if (draft.prior && !draft.source.trim()) throw Error('既刊稿請補上非識別性說明')
-      if (draft.assets.some((a) => !a.credit.trim())) throw Error('請逐張填寫圖片來源及表彰')
       const checked = draftSchema.safeParse(draft)
-      if (!checked.success) throw Error('請補齊稿件、AI 說明與素材來源，並移除信箱、地址等識別資料')
+      if (!checked.success) {
+        const issue = submissionIssue(draft, checked.error)
+        if (issue.field === 'markdown' && mode === '預覽') modeSet('撰寫')
+        report(issue)
+        return
+      }
+      report(null)
       const output = render(checked.data)
       if (output.missing) throw Error('圖片引用需為本稿附件，並有替代文字')
       if (output.unused) throw Error('請移除未引用的附件')
       if (!attest) throw Error('請先確認稿件已移除身分資訊')
       if (!kit) throw Error('請先下載復原包')
-      if (!row && (!ready || !credit)) throw Error('請確認復原包並先領取投稿額度')
+      if (!account && !row && (!ready || !credit)) throw Error('請確認復原包並先領取投稿額度')
       if (stale) throw Error('請核對最新稿版後再送回修訂')
       const fingerprint = !row && credit ? await creditFingerprint(credit) : null
       await write(
         kit.key,
         row ? 'revise' : 'submit',
         row ?? { id: kit.id, version: 0 },
-        row ? { draft, seq: edit } : { invite: credit, draft },
+        row ? { draft, seq: edit } : account ? { draft } : { invite: credit, draft },
         async (request) => {
           try {
             return await send(kit, request)
@@ -334,13 +381,25 @@ function Author() {
       )
       // Acknowledgement ends the write. Status reads have their own retry
       // path and cannot spend a second credit or resubmit a revision.
-      const accepted = { kit, message: row ? '新版已送回' : '已收件，請保留復原包' }
+      const accepted = { kit, message: row ? '新版已送回' : account ? '投稿已收件' : '已收件，請保留復原包' }
       acknowledge(accepted)
       discard()
       if (!row) consumeSubmission(true)
       await readReceipt(accepted)
     })
-  const tools = (
+  const tools = account ? (
+    <button
+      disabled={busy}
+      onClick={() =>
+        task(async () => {
+          if (!row || edit) await sync.flush()
+          await account.back()
+        })
+      }
+    >
+      我的稿件
+    </button>
+  ) : (
     <>
       <button className="quiet" disabled={busy} onClick={() => open(!restore)}>
         <FileKey2 /> 取回稿件
@@ -401,7 +460,9 @@ function Author() {
           {receipt.rotation ? (
             <p>重新讀取會使用新金鑰。請保留新復原包與密碼，核對成功前請勿再次輪替。</p>
           ) : (
-            <p>操作已確認，無須再次送出。可在本頁重讀進度，或稍後用復原包取回稿件。</p>
+            <p>
+              操作已確認，無須再次送出。可在本頁重讀進度，或稍後{account ? '重新登入' : '用復原包'}取回稿件。
+            </p>
           )}
           <button className="primary" disabled={busy} onClick={() => task(() => readReceipt(receipt))}>
             <RefreshCw /> 重新讀取進度
@@ -442,7 +503,7 @@ function Author() {
               <h2>
                 <ShieldCheck /> 作者操作
               </h2>
-              {draftPanel}
+              {!account && draftPanel}
               {row.status === 'ChangesRequested' && (
                 <button
                   className="primary wide"
@@ -563,7 +624,16 @@ function Author() {
                 </fieldset>
               )}
               {row.consent && <p>已確認第 {row.revision.seq} 版 · CC BY-SA 4.0</p>}
-              {row.status === 'Published' &&
+              {account && row.status === 'Scheduled' && (
+                <p>
+                  預定 {new Date(row.scheduled).toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' })}
+                  （台北）出刊
+                </p>
+              )}
+              {account && row.publicURL && <PublicationLink url={row.publicURL} />}
+              {account && row.payment && <Payout payment={row.payment} run={run} busy={busy} />}
+              {!account &&
+                row.status === 'Published' &&
                 eligibility(row.revision) === '可模擬評級' &&
                 row.royaltyTitle && (
                   <RecipientHistory
@@ -583,46 +653,55 @@ function Author() {
                 ))}
               {row.reason && <p>{row.reason}</p>}
               <details>
-                <summary>金鑰與撤回</summary>
-                <Field label="新復原密碼">
-                  <input
-                    disabled={busy}
-                    type="password"
-                    value={recoveryPassword}
-                    onChange={(e) => setRecoveryPassword(e.target.value)}
-                  />
-                </Field>
-                <button
-                  onClick={() =>
-                    task(async () => {
-                      const base = kit.key + '/' + row.version
-                      const k = rotation.current?.base === base ? rotation.current.k : await createKit(row.id)
-                      const box = await encrypt(k, recoveryPassword)
-                      download('tem-next-' + k.id.slice(0, 8) + '.json', box)
-                      if (!window.confirm('已妥善保存新復原包？確認輪替後舊包將會失效。')) return
-                      rotation.current = { base, k }
-                      const proof = await signature(
-                        k,
-                        'tem-rotate-v1/' + row.id + '/' + row.version + '/' + kit.key,
-                      )
-                      const accepted: Receipt = { kit: k, message: '逐稿金鑰已輪替', rotation: 'confirmed' }
-                      try {
-                        await write(kit.key, 'rotate', row, proof, (request) => send(kit, request))
-                        // Acknowledgement invalidates the previous kit immediately.
-                        store(k)
-                      } catch (e) {
-                        if (!(e instanceof UnconfirmedWrite)) throw e
-                        // Keep both kits until a signed read establishes which one is active.
-                        accepted.rotation = 'pending'
+                <summary>{account ? '撤回稿件' : '金鑰與撤回'}</summary>
+                {!account && (
+                  <>
+                    <Field label="新復原密碼">
+                      <input
+                        disabled={busy}
+                        type="password"
+                        value={recoveryPassword}
+                        onChange={(e) => setRecoveryPassword(e.target.value)}
+                      />
+                    </Field>
+                    <button
+                      onClick={() =>
+                        task(async () => {
+                          const base = kit.key + '/' + row.version
+                          const k =
+                            rotation.current?.base === base ? rotation.current.k : await createKit(row.id)
+                          const box = await encrypt(k, recoveryPassword)
+                          download('tem-next-' + k.id.slice(0, 8) + '.json', box)
+                          if (!window.confirm('已妥善保存新復原包？確認輪替後舊包將會失效。')) return
+                          rotation.current = { base, k }
+                          const proof = await signature(
+                            k,
+                            'tem-rotate-v1/' + row.id + '/' + row.version + '/' + kit.key,
+                          )
+                          const accepted: Receipt = {
+                            kit: k,
+                            message: '逐稿金鑰已輪替',
+                            rotation: 'confirmed',
+                          }
+                          try {
+                            await write(kit.key, 'rotate', row, proof, (request) => send(kit, request))
+                            // Acknowledgement invalidates the previous kit immediately.
+                            store(k)
+                          } catch (e) {
+                            if (!(e instanceof UnconfirmedWrite)) throw e
+                            // Keep both kits until a signed read establishes which one is active.
+                            accepted.rotation = 'pending'
+                          }
+                          setRecoveryPassword('')
+                          acknowledge(accepted)
+                          await readReceipt(accepted)
+                        })
                       }
-                      setRecoveryPassword('')
-                      acknowledge(accepted)
-                      await readReceipt(accepted)
-                    })
-                  }
-                >
-                  輪替逐稿金鑰
-                </button>
+                    >
+                      輪替逐稿金鑰
+                    </button>
+                  </>
+                )}
                 {[
                   'Submitted',
                   'InReview',
@@ -672,7 +751,7 @@ function Author() {
           </button>
         </div>
       </div>
-      <fieldset className="columns draft-fields" disabled={busy}>
+      <fieldset className="columns draft-fields" disabled={busy} ref={fields}>
         <section className="paper">
           <div className="toolbar">
             <div className="tabs">
@@ -704,14 +783,18 @@ function Author() {
             <input
               className="headline"
               aria-label="文章標題"
-              placeholder="輸入文章標題"
+              placeholder="輸入文章標題（必填）"
+              required
+              {...invalid('title')}
               value={draft.title}
               onChange={(e) => update({ title: e.target.value })}
             />
+            {feedback('title')}
             <div className="byline">
               <span>作者</span>
               <input
                 aria-label="顯示署名"
+                {...invalid('byline')}
                 value={draft.byline}
                 onChange={(e) => update({ byline: e.target.value })}
               />
@@ -730,6 +813,7 @@ function Author() {
                 )}
               </select>
             </div>
+            {feedback('byline')}
             {mode !== '預覽' && (
               <div className="format">
                 {['標題', '粗體', '程式碼', '公式'].map((l, i) => (
@@ -771,7 +855,8 @@ function Author() {
                 </label>
               </div>
             )}
-            <div className={mode === '並排' ? 'split' : ''}>
+            {feedback('markdown')}
+            <div className={mode === '並排' ? 'split' : ''} {...invalid('markdown')}>
               {mode !== '預覽' && (
                 <CodeMirror
                   key={draftKey + ':' + importCount}
@@ -795,7 +880,7 @@ function Author() {
             </div>
             <div className="count">
               <span>Markdown　·　{Array.from(draft.markdown).length} 字元</span>
-              <span>僅存於本頁，離開前請備份草稿</span>
+              {account ? sync.status : <span>僅存於本頁，離開前請備份草稿</span>}
             </div>
             {draftPanel}
             <Checks
@@ -808,10 +893,12 @@ function Author() {
                 })
               }
             />
+            {feedback('assets')}
             {draft.assets.map((a, i) => (
               <section key={a.name}>
                 <Field label={a.name + ' 來源及表彰'}>
                   <input
+                    {...invalid('assets', i)}
                     value={a.credit}
                     onChange={(e) =>
                       update({
@@ -820,6 +907,7 @@ function Author() {
                     }
                   />
                 </Field>
+                {feedback('assets', i)}
                 <select
                   value={a.rights}
                   onChange={(e) =>
@@ -842,7 +930,7 @@ function Author() {
           </div>
         </section>
         <aside className="rail">
-          {!row && <CreditPanel quota={quota} setQuota={setQuota} task={task} />}
+          {!account && !row && <CreditPanel quota={quota} setQuota={setQuota} task={task} />}
           <section className="card">
             <h2>
               <PenLine /> 投稿設定
@@ -850,10 +938,12 @@ function Author() {
             <Field label="主題標籤">
               <input
                 placeholder="例如 Ethereum, ZK"
+                {...invalid('tags')}
                 value={draft.tags.join(',')}
                 onChange={(e) => update({ tags: e.target.value ? e.target.value.split(',') : [] })}
               />
             </Field>
+            {feedback('tags')}
             <Field label="AI 使用揭露">
               <select value={draft.ai} onChange={(e) => update({ ai: e.target.value as Draft['ai'] })}>
                 {aiLevels.map((v) => (
@@ -864,11 +954,13 @@ function Author() {
             {draft.ai !== '未使用' && (
               <textarea
                 aria-label="AI 使用說明"
+                {...invalid('explanation')}
                 value={draft.explanation}
                 placeholder="說明 AI 協助範圍"
                 onChange={(e) => update({ explanation: e.target.value })}
               />
             )}
+            {feedback('explanation')}
             <label className="tick">
               <input
                 type="checkbox"
@@ -880,10 +972,21 @@ function Author() {
             </label>
             {draft.prior ? (
               <Field label="非識別性說明" hint="原文可能揭露身分。既刊稿不列入獎勵。">
-                <input value={draft.source} onChange={(e) => update({ source: e.target.value })} />
+                <input
+                  {...invalid('source')}
+                  value={draft.source}
+                  onChange={(e) => update({ source: e.target.value })}
+                />
               </Field>
             ) : (
-              <Field label="稿費意向" hint="目前僅供模擬，請勿輸入錢包。">
+              <Field
+                label="稿費意向"
+                hint={
+                  account
+                    ? '選「待決」或「領取」可在出刊後決定收款地址或捐贈。選「捐給 TEM」會在出刊後直接登記金庫。'
+                    : '目前僅供模擬，請勿輸入錢包。'
+                }
+              >
                 <select
                   value={draft.reward}
                   onChange={(e) => update({ reward: e.target.value as Draft['reward'] })}
@@ -894,6 +997,7 @@ function Author() {
                 </select>
               </Field>
             )}
+            {feedback('source')}
             <div className="note">
               <ShieldCheck />{' '}
               <span>
@@ -907,9 +1011,9 @@ function Author() {
           </section>
           <section className="card">
             <h2>
-              <KeyRound /> {row ? '送回修訂' : '逐稿復原包'}
+              <KeyRound /> {row ? '送回修訂' : account ? '確認投稿' : '逐稿復原包'}
             </h2>
-            {!row && (
+            {!account && !row && (
               <>
                 <small>每篇稿件使用獨立金鑰，遺失無法用信箱找回。</small>
                 {!kit ? (
@@ -973,22 +1077,50 @@ function Author() {
             )}
             <button
               className="primary wide"
-              disabled={busy || !kit || (!row && !credit) || stale}
+              disabled={busy || !kit || (!account && !row && !credit) || stale}
               onClick={submit}
             >
               {row ? '送回修訂' : '送出投稿'}
               <ArrowRight />
             </button>
+            {account && !row && drafts.new && (
+              <button
+                className="danger"
+                onClick={() => {
+                  if (window.confirm('確定從帳號刪除這份草稿？'))
+                    void task(async () => {
+                      await sync.flush(null)
+                      discard()
+                      await account.back()
+                    })
+                }}
+              >
+                刪除草稿
+              </button>
+            )}
             {row && (
               <>
-                <button onClick={() => toggle(null)}>回到審稿進度</button>
+                <button
+                  onClick={() =>
+                    task(async () => {
+                      await sync.flush()
+                      toggle(null)
+                    })
+                  }
+                >
+                  回到審稿進度
+                </button>
                 <button
                   className="danger"
                   onClick={() => {
-                    if (window.confirm('確定捨棄本頁這份未送出的草稿？')) discard()
+                    if (window.confirm('確定捨棄這份未送出的草稿？'))
+                      void task(async () => {
+                        await sync.flush(null)
+                        discard()
+                      })
                   }}
                 >
-                  捨棄本機草稿
+                  {account ? '捨棄修訂草稿' : '捨棄本機草稿'}
                 </button>
               </>
             )}
@@ -998,4 +1130,10 @@ function Author() {
     </Shell>
   )
 }
-createRoot(document.getElementById('root')!).render(<Author />)
+createRoot(document.getElementById('root')!).render(
+  location.hash === '#lab' ? (
+    <Author />
+  ) : (
+    <Accounts>{(account) => <Author key={account.id} account={account} />}</Accounts>
+  ),
+)

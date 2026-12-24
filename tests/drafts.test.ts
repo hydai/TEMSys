@@ -3,6 +3,7 @@ import { createDecipheriv, pbkdf2Sync, randomFillSync } from 'node:crypto'
 import test from 'node:test'
 import { PNG } from 'pngjs'
 import { decryptDraft, draftBase, encryptDraft } from '../apps/draft-file.ts'
+import { submissionIssue } from '../apps/draft-validation.ts'
 import { pack } from '../packages/proofs.ts'
 import { blank, draftSchema, type Draft, type Revision } from '../packages/shared.ts'
 
@@ -15,6 +16,43 @@ const revision = (article: string, seq: number): Revision => ({
   created: 1,
   seq,
   root: pack(article, text, 1, null).root,
+})
+
+test('submission feedback identifies the failing field without repeating personal data', () => {
+  function problem(fields: Partial<Draft>) {
+    const draft = { ...text, ...fields }
+    const result = draftSchema.safeParse(draft)
+    assert.ok(!result.success)
+    return submissionIssue(draft, result.error)
+  }
+  const article: Partial<Draft> = {
+    title: '',
+    markdown: '# Hi\n## Hello\n\n- 1\n- 2\n- 3',
+    ai: '大綱建議',
+    explanation: '討論大綱',
+    tags: ['ZK'],
+  }
+  assert.deepEqual(problem(article), { field: 'title', message: '請填寫文章標題' })
+  assert.ok(draftSchema.safeParse({ ...text, ...article, title: 'Hi' }).success)
+  assert.match(problem({ title: '過'.repeat(121) }).message, /文章標題最多 120/)
+  assert.equal(problem({ byline: '  ' }).field, 'byline')
+  assert.equal(problem({ markdown: '\n' }).field, 'markdown')
+  assert.equal(problem({ ai: '大綱建議' }).field, 'explanation')
+  assert.equal(problem({ prior: true }).field, 'source')
+  assert.match(problem({ tags: ['ZK', ''] }).message, /空白標籤/)
+  assert.match(problem({ tags: Array(7).fill('ZK') }).message, /六個/)
+  const privateText = problem({ markdown: 'writer@example.test' })
+  assert.match(privateText.message, /內文.*信箱/)
+  assert.doesNotMatch(privateText.message, /writer@example.test/)
+  const rights = 'CC0' as const
+  const image = problem({
+    assets: [
+      { name: 'image-1.png', data: 'AAAA', rights, credit: '自行繪製' },
+      { name: 'image-2.png', data: 'AAAA', rights, credit: '' },
+    ],
+  })
+  assert.equal(image.index, 1)
+  assert.match(image.message, /image-2.png/)
 })
 
 test('an unfinished draft round-trips verbatim with six attachments and no submission state', async () => {

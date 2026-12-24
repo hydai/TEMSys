@@ -194,7 +194,7 @@ async function newPage(n: number, width = 1360) {
     }
     return route.continue()
   })
-  await page.goto(root(n))
+  await page.goto(root(n) + (n === 0 ? '#lab' : ''))
   return page
 }
 async function saveDraft(page: Page, path: string) {

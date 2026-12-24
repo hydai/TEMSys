@@ -60,7 +60,7 @@ export async function post<T>(path: string, data: unknown = {}, token = ''): Pro
     if (r.status >= 500 || !json || typeof json !== 'object') throw Error('伺服器回應異常')
   } catch (e) {
     if (e instanceof SessionExpired || e instanceof AccessRevoked) throw e
-    if (path === 'message') {
+    if (path === 'message' || path === 'account/message') {
       const body = data as { action?: string; request?: Action }
       if ((body.request?.action ?? body.action) !== 'read') throw new UnconfirmedWrite()
     }
@@ -504,7 +504,7 @@ export function Reading({
               AI · {rev.ai} {rev.explanation}
             </p>
             <p>既刊 · {rev.prior ? '是 ' + rev.source : '否'}</p>
-            <p>獎勵 · {eligibility(rev)}</p>
+            <p>獎勵 · {r.workflow === 'email' && !rev.prior ? rev.reward : eligibility(rev)}</p>
             <a href={licenseURL} target="_blank" rel="noreferrer">
               CC BY-SA 4.0 ↗
             </a>

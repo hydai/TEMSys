@@ -17,11 +17,20 @@ test('the README architecture diagram renders as SVG with every label', () => {
   const html = page(readme)
   assert.match(html, /^<div id="passage-1"><figure class="diagram"><svg /)
   assert.doesNotMatch(html, /diagram-source/)
-  for (const text of ['作者的逐稿工作區', 'VPS 私有編輯服務', '社群自架站', '投稿、修訂、查收', '僅合成資料'])
+  for (const text of [
+    '作者的逐稿工作區',
+    'VPS 私有編輯服務',
+    '社群自架站',
+    '投稿、修訂、查收',
+    '僅合成資料',
+    'Telegram bot',
+    'Email 寄件服務',
+    'RoyaltyAutoClaim v2',
+  ])
     assert.ok(html.includes('>' + text + '<'), text)
   const flow = parseFlowchart(readme)
-  assert.equal(flow.nodes.length, 9)
-  assert.equal(flow.edges.length, 8)
+  assert.equal(flow.nodes.length, 12)
+  assert.equal(flow.edges.length, 11)
   assert.equal(flow.edges.find((e) => e.to === 'mock')!.line, 'dotted')
   // One searchable, citable passage for the whole figure.
   const parts = passages(html)

@@ -2,40 +2,44 @@
 
 TEMSys 是台北以太坊社群（Taipei Ethereum Meetup，TEM）自架的 Markdown 投稿、審稿與出版系統。編輯團隊管理收稿與出刊，讀者能帶走完整的已授權公開內容，在自己的主機重建閱讀站。
 
-**僅限本機與合成資料。** 可以從投稿、退修一路操作到出刊、撤稿與備份還原。匿名信任模型尚未決定。作者端和簽發服務仍由同一組人控制，請勿使用真人稿件、常用身分、真實錢包或實際支付資料。
+第一版以 Email 登入、自動儲存和通知為主。審稿人可以在編輯室或 Telegram 接審，兩人同意後交由作者確認授權，再由系統安排出刊。保留逐段討論、版本比較、匿名或筆名署名、離線驗證與稿費匿名評級。
+
+**預設只做本機合成演練。** 請使用測試稿件與 `example.test` 信箱。預設不寄外部信件、不啟動 Telegram、不送出交易。外部介面的狀態、限制及啟動條件見[整合手冊](docs/integrations.md)。
 
 ## 在本機試跑
 
-需要 Node.js 24.13 以上、npm 與 Git。在專案根目錄執行下列指令。
+需要 Node.js 24.13 以上、npm 與 Git。
 
 ```sh
 npm ci
 npm run demo
 ```
 
-初次啟動會印出隨機測試密碼，請另行保存。每次執行 demo 都會產生一個一次性額度。也能用 `npm run manage -- invite` 另取額度。預設資料放在 `.local/runtime/`。
+初次啟動會印出工作人員測試密碼，請另行保存。資料預設放在 `.local/runtime/`。
 
-| 入口 | 操作 |
-| --- | --- |
-| [投稿工作區](http://127.0.0.1:4173/) | 貼上邀請碼並按「預先領取額度」。可[下載加密額度檔](docs/local.md#預領與復原投稿額度)留待下次使用。載入範例，另建逐稿復原包並保存密碼，確認後投稿 |
-| [編輯室](http://localhost:4174/) | 分別用 `editor` 指派和 `reviewer` 審稿。出刊後，責任編輯可[選取原文並匯出作者同意的官方改作](docs/local.md#編排官方改作)。兩個帳號請在不同瀏覽器工作階段操作。`keeper`、`steward` 負責管理人員及額度 |
-| [閱讀專欄](http://127.0.0.1:4175/) | 作者確認授權、編輯安排出刊後，讀者能[比對題材與查閱出處](docs/local.md#比對已刊題材)、下載原文庫與離線版、[驗證指定版次](docs/local.md#離線驗證發表紀錄)及獨立重建網站 |
+1. 到[投稿工作區](http://127.0.0.1:4173/)輸入 `writer@example.test` 取得驗證碼。在同一目錄另開終端機執行 `npm run manage -- mail writer@example.test`。登入後可寫新稿或載入範例。等畫面顯示「已自動儲存」，重新登入即可續寫。
+2. 用三個獨立工作階段開啟[編輯室](http://localhost:4174/)。由 `editor` 提名 `reviewer` 和 `reviewer2`，兩位各自接受審稿、留言或同意本版。兩位同意後，作者在投稿頁更新進度，確認定稿與授權。
+3. 系統排入下一個可用的台北中午時段。編輯可改期或立即出刊。作者可在出刊後取得原文網址並自行匯入 Medium。讀者可在[閱讀專欄](http://127.0.0.1:4175/)驗證簽章及下載原文庫。
+4. 選擇「待決」或「領取」的作者在出刊後確認本機合成地址或改捐給 TEM。捐贈稿使用共用測試金庫。依[離線評級說明](docs/local.md#可選的-semaphore-實驗)準備電路後執行 `npm run lab:rating`。作者重新整理進度即可模擬領款，捐贈稿可核對模擬結果。
 
-各方操作後按「更新」或「更新進度」查收。離開分頁前，可用[離線草稿](docs/local.md#備份與匯入離線草稿)加密保存未送出的內文、插圖與投稿設定。已送出的稿件用逐稿復原包取回。完整的[試跑、驗證及交接手冊](docs/local.md)包含 Docker Compose、角色操作、故障復原與測試指令。
+## 第一版範圍
 
-## 第一版目標
+[第一版規格與驗收](docs/v1.md)列出投稿至領款的狀態與限制。TEM 可以透過私人信箱聯絡作者。公開署名獨立，作者可以選擇匿名，但這不保證營運方無法辨認作者。舊文遷移與發表證明上鏈延後。
 
-從新稿開始，讓作者可以用每篇獨立的身分收取建議及交回修訂。TEM 營運方也不能從平台資料把稿件對到真人、常用帳號或常用錢包。允許公開「這篇稿件的專用收款地址」。先以合成資料研究 RoyaltyAutoClaim v2，暫緩真實領款。舊文遷移另案處理。
+[匿名實驗入口](http://127.0.0.1:4173/#lab)保留邀請碼、逐稿金鑰及舊版審稿規則，另見[本機手冊](docs/local.md)。下列實驗指令供研究與回歸測試使用。
 
-下圖是正式環境的規劃。本機以三個連接埠、獨立 Git 庫和檔案鏡像演練，未部署到 VPS、Cloudflare 或異地儲存。
+下圖說明預定部署。Telegram 和編輯室共用私有服務的稿件狀態。Email、Telegram 與合約均需另行設定。本機預設以合成資料測試。
 
 ```mermaid
 flowchart TD
     author["作者的逐稿工作區"] -->|投稿、修訂、查收| app["VPS 私有編輯服務"]
-    staff["編輯與審稿人"] -->|指派、討論、核稿| app
+    staff["編輯與審稿人"] -->|提名、討論、審稿| app
+    bot["Telegram bot"] <-->|待辦、接審、同意| app
+    app -->|驗證碼、進度通知| mail["Email 寄件服務"]
     app --> backup["加密異地備份"]
     app -.->|僅合成資料| mock["v2 離線狀態模擬"]
-    app -->|核准定稿| release["出版封裝"]
+    app <-->|登記、核對| royalty["RoyaltyAutoClaim v2"]
+    app -->|授權與排程| release["出版封裝"]
     release --> repo["公開 Git 與獨立鏡像"]
     repo -->|靜態建置| site["Cloudflare 閱讀站"]
     repo -->|下載與重建| fork["社群自架站"]
@@ -46,7 +50,7 @@ flowchart TD
 1. 讀[決策紀錄](docs/decisions.md)，先區分已確認的方向與待實驗的設計。
 2. 用[需求索引](docs/requirements.md)從使用情境追到規格、實作及驗收。相同數字指向同一需求，例如 R05 → S05 → I05 → T05。
 3. 依[工程交接](docs/implementation.md)核對程式與測試，重跑[匿名可行性驗證](docs/privacy.md)。
-4. 編輯流程查[核心規格](docs/spec.md)，出刊查[公開資料格式](docs/publication.md)，稿費查[v2 相容性](docs/royalty.md)。
+4. 編輯流程查[第一版規格](docs/v1.md)，出刊查[公開資料格式](docs/publication.md)，郵件、Telegram 及稿費查[整合手冊](docs/integrations.md)。
 5. 維運查[部署選型與復原演練](docs/deployment.md)。發表證明、群組資格、AI 與舊文整理另見[後續規格](docs/extensions.md)。
 
 ## 可直接執行的離線檢查
@@ -89,7 +93,7 @@ python3 docs/examples/privacy_check.py
 
 ## 現行流程的依據
 
-[專欄首頁](https://medium.com/taipei-ethereum-meetup/)與 [2026 徵稿規則](https://medium.com/taipei-ethereum-meetup/tem-medium-2026-call-for-articles-f41e7221ded7)記錄了原有 Medium 草稿、Email 聯絡、AI 揭露、審稿與獎勵規則。現有[稿費網站](https://ethertw.github.io/RoyaltyAutoClaim/)及其[原始碼快照](https://github.com/EtherTW/RoyaltyAutoClaim/tree/f43e779917b5d71f3245433487edd4a06759bf5d)是相容性分析的依據。資料最小化與逐稿聯絡方式是本案對現行流程的調整。
+[專欄首頁](https://medium.com/taipei-ethereum-meetup/)與 [2026 徵稿規則](https://medium.com/taipei-ethereum-meetup/tem-medium-2026-call-for-articles-f41e7221ded7)記錄了原有 Medium 草稿、Email 聯絡、AI 揭露、審稿與獎勵規則。現有[稿費網站](https://ethertw.github.io/RoyaltyAutoClaim/)及其[原始碼快照](https://github.com/EtherTW/RoyaltyAutoClaim/tree/f43e779917b5d71f3245433487edd4a06759bf5d)是相容性分析的依據。第一版改由 TEMSys 接收投稿、聯繫作者並先行出刊，再由作者選擇是否轉載。
 
 ## 授權
 

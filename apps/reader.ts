@@ -49,7 +49,7 @@ ${instructions}
 <p class="digest">目錄與詞典摘要　${snapshot}</p>
 <p>結果只反映指定快照。要查核後續更正或撤稿，請另行核對參照快照的摘要，在指令末尾加上 <code>--against 參照目錄 摘要</code>。</p></details>`
 }
-function page(title: string, p: string, content: string, lang = 'zh-TW') {
+function page(title: string, p: string, content: string, lang = 'zh-TW', original = '') {
   const body =
     `<!doctype html><html lang="` +
     escape(lang) +
@@ -61,6 +61,7 @@ function page(title: string, p: string, content: string, lang = 'zh-TW') {
     `reader/style.css"><link rel="stylesheet" href="` +
     p +
     `reader/katex.min.css">` +
+    (original ? '<link rel="canonical" href="' + origin + '/' + original + '">' : '') +
     (p ? '' : '<link rel="stylesheet" href="reader/search.css">') +
     `
  <link rel="alternate" type="application/rss+xml" href="` +
@@ -159,6 +160,7 @@ for (const e of editions) {
         evidence(prefix, item.article, entry) +
         '</article>',
       d.language,
+      link,
     )
   }
   writePage(link + 'v' + entry.number + '/index.html', version('../../../'))
